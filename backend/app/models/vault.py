@@ -43,7 +43,7 @@ class Evidence(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     collected_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
-    metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    extra_metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     tags: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
     is_exported: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
@@ -65,4 +65,4 @@ class EvidenceAccessRecord(Base, UUIDPrimaryKeyMixin):
     accessed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False, index=True
     )
-    metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    extra_metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)

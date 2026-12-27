@@ -58,7 +58,7 @@ async def store_evidence(
         stored_path=stored_path,
         file_size=file_size,
         mime_type=mime_type,
-        metadata=data.metadata,
+        extra_metadata=data.metadata,
         tags=data.tags,
     )
     db.add(evidence)

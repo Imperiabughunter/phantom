@@ -9,6 +9,8 @@ uvicorn[standard]>=0.30.0
 # Data validation
 pydantic>=2.7.0
 pydantic-settings>=2.3.0
+pydantic[email]>=2.7.0
+email-validator>=2.1.0
 
 # Database
 sqlalchemy[asyncio]>=2.0.30

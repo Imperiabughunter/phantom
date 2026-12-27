@@ -246,7 +246,7 @@ def upgrade() -> None:
         sa.Column("duration_seconds", sa.Integer()),
         sa.Column("activity_count", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("investigation_id", sa.String(36)),
-        sa.Column("metadata", JSONB(), nullable=False, server_default="{}"),
+        sa.Column("extra_metadata", JSONB(), nullable=False, server_default="{}"),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
     )
@@ -290,7 +290,7 @@ def upgrade() -> None:
         sa.Column("file_extension", sa.String(50)),
         sa.Column("upload_ip", sa.String(45)),
         sa.Column("is_safe_to_store", sa.Boolean(), nullable=False, server_default=sa.true()),
-        sa.Column("metadata", JSONB(), nullable=False, server_default="{}"),
+        sa.Column("extra_metadata", JSONB(), nullable=False, server_default="{}"),
         sa.Column("investigation_id", sa.String(36)),
         sa.Column("incident_id", sa.String(36)),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
@@ -394,7 +394,7 @@ def upgrade() -> None:
         sa.Column("relationship_type", sa.String(100), nullable=False),
         sa.Column("confidence", sa.Float(), nullable=False, server_default="0.5"),
         sa.Column("evidence_basis", sa.Text()),
-        sa.Column("metadata", JSONB(), nullable=False, server_default="{}"),
+        sa.Column("extra_metadata", JSONB(), nullable=False, server_default="{}"),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
     )
@@ -515,7 +515,7 @@ def upgrade() -> None:
         sa.Column("file_size", sa.Integer()),
         sa.Column("mime_type", sa.String(255)),
         sa.Column("collected_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("metadata", JSONB(), nullable=False, server_default="{}"),
+        sa.Column("extra_metadata", JSONB(), nullable=False, server_default="{}"),
         sa.Column("tags", JSONB(), nullable=False, server_default="[]"),
         sa.Column("is_exported", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
@@ -533,7 +533,7 @@ def upgrade() -> None:
         sa.Column("action", sa.String(100), nullable=False),
         sa.Column("ip_address", sa.String(45)),
         sa.Column("accessed_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("metadata", JSONB(), nullable=False, server_default="{}"),
+        sa.Column("extra_metadata", JSONB(), nullable=False, server_default="{}"),
     )
 
     # INTELLIGENCE
@@ -659,7 +659,7 @@ def upgrade() -> None:
         sa.Column("decision", sa.String(50), nullable=False),
         sa.Column("reason", sa.Text()),
         sa.Column("decided_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("metadata", JSONB(), nullable=False, server_default="{}"),
+        sa.Column("extra_metadata", JSONB(), nullable=False, server_default="{}"),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
     )

@@ -40,7 +40,7 @@ class AuthorisationError(PhantomException):
 
 
 class ValidationError(PhantomException):
-    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
     code = "VALIDATION_ERROR"
     message = "Request validation failed."
 

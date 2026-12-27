@@ -68,7 +68,7 @@ class InvestigationRelationship(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # connected_to | associated_with | resolves_to | hosted_on | belongs_to
     confidence: Mapped[float] = mapped_column(Float, default=0.5, nullable=False)
     evidence_basis: Mapped[str | None] = mapped_column(Text, nullable=True)
-    metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    extra_metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
 
     __table_args__ = (
         Index("ix_inv_rel_investigation", "investigation_id"),

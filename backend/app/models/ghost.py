@@ -72,7 +72,7 @@ class DecoySession(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     activity_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     investigation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    extra_metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
 
 
 class SessionActivity(Base, UUIDPrimaryKeyMixin):

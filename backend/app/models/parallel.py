@@ -25,7 +25,7 @@ class SubmittedFile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     file_extension: Mapped[str | None] = mapped_column(String(50), nullable=True)
     upload_ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
     is_safe_to_store: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    extra_metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     investigation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     incident_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 

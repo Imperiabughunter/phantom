@@ -75,4 +75,4 @@ class ApprovalRecord(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     decided_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
-    metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    extra_metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)

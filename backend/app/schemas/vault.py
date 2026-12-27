@@ -45,12 +45,12 @@ class EvidenceResponse(BaseModel):
     file_size: Optional[int]
     mime_type: Optional[str]
     collected_at: datetime
-    metadata: Dict[str, Any]
+    extra_metadata: Dict[str, Any] = Field(default_factory=dict, alias="extra_metadata")
     tags: List[str]
     is_exported: bool
     created_at: datetime
 
-    model_config = {"from_attributes": True}
+    model_config = {"from_attributes": True, "populate_by_name": True}
 
 
 class EvidenceVerifyResponse(BaseModel):

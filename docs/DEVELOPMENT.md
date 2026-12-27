@@ -42,6 +42,8 @@ python ..\scripts\seed.py
 
 # Start backend
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+# or use the startup helper (works from backend/ or project root):
+# python start.py
 ```
 
 Backend is at http://localhost:8000  
@@ -114,10 +116,19 @@ arq app.workers.WorkerSettings
 
 ## Common Issues
 
+**`ModuleNotFoundError: No module named 'app'`**: You ran `python main.py` from inside `backend/app/`. Python puts the current directory on `sys.path`, so it looks for a package called `app` as a sibling of `app/` — it won't find one. Always start the backend from `backend/`:
+
+```bash
+cd backend
+uvicorn app.main:app --reload
+# or
+python start.py
+```
+
 **`asyncpg.exceptions.InvalidPasswordError`**: Check `DATABASE_URL` credentials match your PostgreSQL setup.
 
 **`redis.exceptions.ConnectionError`**: Ensure Redis is running on the configured port.
 
-**`ModuleNotFoundError` in tests**: Run `pytest` from the `backend/` directory, not the project root.
+**`ModuleNotFoundError` in tests**: Run `pytest` from the `backend/` directory, not `backend/app/` or the project root.
 
 **Vite `EADDRINUSE`**: Port 5173 is in use. Run `npm run dev -- --port 5174`.

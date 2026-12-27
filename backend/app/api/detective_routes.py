@@ -8,7 +8,8 @@ from app.core.dependencies import AuthContext, PaginationParams, get_auth_contex
 from app.database.base import get_db
 from app.schemas.detective import (
     CallbackClientCreate, CallbackClientCreatedResponse, CallbackClientResponse,
-    CallbackEventResponse, FindingCreate, FindingResponse,
+    CallbackClientDeactivateResponse,
+    CallbackEventResponse, FindingCreate, FindingResponse, FindingUpdate,
     InvestigationCreate, InvestigationResponse, InvestigationUpdate,
     RelationshipCreate, RelationshipResponse,
 )
@@ -138,6 +139,46 @@ async def add_finding(
     )
 
 
+@router.get("/investigations/{investigation_id}/findings",
+            response_model=list[FindingResponse])
+async def list_findings(
+    investigation_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    findings = await detective_service.list_findings(
+        db, ctx.organisation.id, investigation_id
+    )
+    return [FindingResponse.model_validate(f) for f in findings]
+
+
+@router.patch("/investigations/{investigation_id}/findings/{finding_id}",
+              response_model=FindingResponse)
+async def update_finding(
+    investigation_id: str,
+    finding_id: str,
+    data: FindingUpdate,
+    ctx: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    return await detective_service.update_finding(
+        db, ctx.organisation.id, investigation_id, finding_id, data, ctx.actor_id
+    )
+
+
+@router.delete("/investigations/{investigation_id}/findings/{finding_id}",
+               status_code=204)
+async def delete_finding(
+    investigation_id: str,
+    finding_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    await detective_service.delete_finding(
+        db, ctx.organisation.id, investigation_id, finding_id, ctx.actor_id
+    )
+
+
 @router.post("/investigations/{investigation_id}/relationships",
              response_model=RelationshipResponse, status_code=201)
 async def add_relationship(
@@ -180,6 +221,37 @@ async def register_callback_client(
         consent_confirmed=client.consent_confirmed,
         created_at=client.created_at,
         plaintext_token=plaintext_token,
+    )
+
+
+@router.get("/investigations/{investigation_id}/callback-clients",
+            response_model=list[CallbackClientResponse])
+async def list_callback_clients(
+    investigation_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    clients = await detective_service.list_callback_clients(
+        db, ctx.organisation.id, investigation_id
+    )
+    return [CallbackClientResponse.model_validate(c) for c in clients]
+
+
+@router.post("/callbacks/{client_id}/deactivate",
+             response_model=CallbackClientDeactivateResponse)
+async def deactivate_callback_client(
+    client_id: str,
+    request: Request,
+    ctx: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    client = await detective_service.deactivate_callback_client(
+        db, ctx.organisation.id, client_id, ctx.actor_id, _ip(request)
+    )
+    return CallbackClientDeactivateResponse(
+        id=client.id,
+        is_active=client.is_active,
+        message="Callback client deactivated.",
     )
 
 

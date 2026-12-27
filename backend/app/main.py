@@ -18,6 +18,7 @@ from app.api import (
     nerve_routes, gateway_routes, overview_routes,
 )
 from app.api.ws_routes import router as ws_router
+from app.api.beacon_routes import mgmt_router as beacon_mgmt_router, public_router as beacon_public_router
 
 logger = get_logger("phantom.main")
 
@@ -102,3 +103,5 @@ app.include_router(vault_routes.router)
 app.include_router(intelligence_routes.router)
 app.include_router(nerve_routes.router)
 app.include_router(ws_router)
+app.include_router(beacon_mgmt_router)
+app.include_router(beacon_public_router)

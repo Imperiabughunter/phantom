@@ -160,9 +160,19 @@ export const detective = {
   getEvidence:        (id)    => get(`/detective/investigations/${id}/evidence`),
   getCallbacks:       (id)    => get(`/detective/investigations/${id}/callbacks`),
   addFinding:         (id, d) => post(`/detective/investigations/${id}/findings`, d),
+  listFindings:       (id)    => get(`/detective/investigations/${id}/findings`),
+  updateFinding:      (id, fid, d) => patch(`/detective/investigations/${id}/findings/${fid}`, d),
+  deleteFinding:      (id, fid)    => del(`/detective/investigations/${id}/findings/${fid}`),
   addRelationship:    (id, d) => post(`/detective/investigations/${id}/relationships`, d),
   registerCallback:   (data)  => post('/detective/callbacks/register', data),
+  listCallbackClients:(id)    => get(`/detective/investigations/${id}/callback-clients`),
+  deactivateCallbackClient: (cid) => post(`/detective/callbacks/${cid}/deactivate`),
   listAllCallbacks:   ()      => get('/detective/callbacks'),
+  // Beacons
+  listBeacons:        (invId) => get(`/detective/investigations/${invId}/beacons`),
+  createBeacon:       (invId, formData) => request('POST', `/detective/investigations/${invId}/beacons`, formData),
+  uploadBeaconPayload:(clientId, formData) => request('POST', `/detective/beacons/${clientId}/payload`, formData),
+  listBeaconHits:     (invId, clientId = '') => get(`/detective/investigations/${invId}/beacon-hits${clientId ? `?client_id=${clientId}` : ''}`),
 }
 
 // ── TRACE ─────────────────────────────────────────────────────────────────────

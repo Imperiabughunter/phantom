@@ -87,6 +87,12 @@ async def update_investigation(
         inv.investigator_notes = data.investigator_notes
     if data.assigned_to is not None:
         inv.assigned_to = data.assigned_to
+    if data.attribution_level is not None:
+        inv.attribution_level = data.attribution_level
+    if data.confidence_scores is not None:
+        inv.confidence_scores = data.confidence_scores
+    if data.source_indicators is not None:
+        inv.source_indicators = data.source_indicators
     inv.last_activity_at = datetime.now(timezone.utc)
     await db.flush()
     await audit(db, "investigation.updated", actor_type="user", actor_id=actor_id,
@@ -260,8 +266,21 @@ async def receive_callback(
     if client.callback_count >= client.max_callbacks:
         raise AuthenticationError("Callback limit reached for this client.")
 
-    # Replay protection: check for duplicate source_ip + timestamp within 5s is not feasible
-    # here, so we record is_replay=False and let the analyst assess.
+    # Replay detection: flag if another event from the same source_ip arrived
+    # within the last 10 seconds for this client.
+    is_replay = False
+    if source_ip:
+        from sqlalchemy import func as sa_func
+        replay_check = await db.execute(
+            select(CallbackEvent).where(
+                CallbackEvent.client_id == client.id,
+                CallbackEvent.observed_source_ip == source_ip,
+                CallbackEvent.received_at >= datetime.now(timezone.utc).replace(
+                    second=max(0, datetime.now(timezone.utc).second - 10)
+                ),
+            ).limit(1)
+        )
+        is_replay = replay_check.scalar_one_or_none() is not None
 
     # Filter returned fields to only those in allowed_fields
     allowed = set(client.allowed_fields) if client.allowed_fields else {
@@ -283,18 +302,63 @@ async def receive_callback(
         connection_metadata={},
         test_environment_id=client.test_environment_id,
         is_authenticated=True,
+        is_replay=is_replay,
         raw_headers=filtered_headers,
     )
     db.add(event)
+    await db.flush()
+
+    # Auto-create a vault evidence record linking this callback event
+    from app.schemas.vault import EvidenceCreate
+    from app.services.vault import store_evidence
+    ev_data = EvidenceCreate(
+        evidence_type="callback",
+        title=f"Callback from {source_ip or 'unknown'} — client {client.name}",
+        description=(
+            f"Authenticated callback received for investigation {client.investigation_id}. "
+            f"Source IP: {source_ip or 'unknown'}. Replay: {is_replay}."
+        ),
+        source="callback_infrastructure",
+        collection_method="automatic",
+        investigation_id=client.investigation_id,
+        metadata={
+            "callback_event_id": event.id,
+            "client_id": client.id,
+            "source_ip": source_ip,
+            "user_agent": user_agent,
+            "is_replay": is_replay,
+        },
+        tags=["callback", "auto-collected"],
+    )
+    evidence = await store_evidence(
+        db, client.organisation_id, ev_data,
+        actor_id="system", actor_type="system",
+    )
+    event.evidence_id = evidence.id
+    await db.flush()
 
     client.callback_count += 1
     client.last_callback_at = datetime.now(timezone.utc)
+
+    # Keep related_callback_ids on the investigation up to date
+    inv_result = await db.execute(
+        select(Investigation).where(Investigation.id == client.investigation_id)
+    )
+    inv = inv_result.scalar_one_or_none()
+    if inv is not None:
+        ids = list(inv.related_callback_ids or [])
+        if event.id not in ids:
+            ids.append(event.id)
+        inv.related_callback_ids = ids
+        inv.last_activity_at = datetime.now(timezone.utc)
+
     await db.flush()
 
     await audit(db, "callback.received", actor_type="system",
                 organisation_id=client.organisation_id,
                 target_type="investigation", target_id=client.investigation_id,
-                context={"client_id": client.id, "source_ip": source_ip})
+                context={"client_id": client.id, "source_ip": source_ip,
+                         "is_replay": is_replay, "evidence_id": evidence.id})
 
     return event
 
@@ -309,3 +373,112 @@ async def list_callbacks(
         ).order_by(CallbackEvent.received_at.desc())
     )
     return list(result.scalars().all())
+
+
+# ── Callback client management ────────────────────────────────────────────────
+
+async def list_callback_clients(
+    db: AsyncSession, org_id: str, inv_id: str,
+) -> list[CallbackClient]:
+    await get_investigation(db, org_id, inv_id)
+    result = await db.execute(
+        select(CallbackClient).where(
+            CallbackClient.investigation_id == inv_id,
+            CallbackClient.organisation_id == org_id,
+        ).order_by(CallbackClient.created_at.desc())
+    )
+    return list(result.scalars().all())
+
+
+async def deactivate_callback_client(
+    db: AsyncSession, org_id: str, client_id: str,
+    actor_id: str, ip: str | None = None,
+) -> CallbackClient:
+    result = await db.execute(
+        select(CallbackClient).where(
+            CallbackClient.id == client_id,
+            CallbackClient.organisation_id == org_id,
+        )
+    )
+    client = result.scalar_one_or_none()
+    if not client:
+        raise NotFoundError("Callback client not found.")
+    client.is_active = False
+    await db.flush()
+    await audit(db, "callback_client.deactivated", actor_type="user", actor_id=actor_id,
+                organisation_id=org_id, target_type="callback_client", target_id=client_id,
+                ip_address=ip)
+    return client
+
+
+# ── Finding management ────────────────────────────────────────────────────────
+
+async def list_findings(
+    db: AsyncSession, org_id: str, inv_id: str,
+) -> list[InvestigationFinding]:
+    await get_investigation(db, org_id, inv_id)
+    result = await db.execute(
+        select(InvestigationFinding).where(
+            InvestigationFinding.investigation_id == inv_id,
+            InvestigationFinding.organisation_id == org_id,
+        ).order_by(InvestigationFinding.created_at.desc())
+    )
+    return list(result.scalars().all())
+
+
+async def update_finding(
+    db: AsyncSession, org_id: str, inv_id: str, finding_id: str,
+    data: "FindingUpdate",
+    actor_id: str,
+) -> InvestigationFinding:
+    from app.schemas.detective import FindingUpdate  # avoid circular at module load
+    await get_investigation(db, org_id, inv_id)
+    result = await db.execute(
+        select(InvestigationFinding).where(
+            InvestigationFinding.id == finding_id,
+            InvestigationFinding.investigation_id == inv_id,
+            InvestigationFinding.organisation_id == org_id,
+        )
+    )
+    finding = result.scalar_one_or_none()
+    if not finding:
+        raise NotFoundError("Finding not found.")
+    if data.title is not None:
+        finding.title = data.title
+    if data.description is not None:
+        finding.description = data.description
+    if data.finding_type is not None:
+        finding.finding_type = data.finding_type
+    if data.category is not None:
+        finding.category = data.category
+    if data.confidence is not None:
+        finding.confidence = data.confidence
+    if data.evidence_references is not None:
+        finding.evidence_references = data.evidence_references
+    if data.supporting_data is not None:
+        finding.supporting_data = data.supporting_data
+    await db.flush()
+    await audit(db, "investigation.finding_updated", actor_type="user", actor_id=actor_id,
+                organisation_id=org_id, target_type="investigation", target_id=inv_id)
+    return finding
+
+
+async def delete_finding(
+    db: AsyncSession, org_id: str, inv_id: str, finding_id: str,
+    actor_id: str,
+) -> None:
+    await get_investigation(db, org_id, inv_id)
+    result = await db.execute(
+        select(InvestigationFinding).where(
+            InvestigationFinding.id == finding_id,
+            InvestigationFinding.investigation_id == inv_id,
+            InvestigationFinding.organisation_id == org_id,
+        )
+    )
+    finding = result.scalar_one_or_none()
+    if not finding:
+        raise NotFoundError("Finding not found.")
+    await db.delete(finding)
+    await db.flush()
+    await audit(db, "investigation.finding_deleted", actor_type="user", actor_id=actor_id,
+                organisation_id=org_id, target_type="investigation", target_id=inv_id)

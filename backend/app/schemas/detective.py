@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class InvestigationCreate(BaseModel):
@@ -15,12 +15,27 @@ class InvestigationCreate(BaseModel):
     source_indicators: List[Dict[str, Any]] = Field(default_factory=list)
 
 
+INVESTIGATION_STATUSES = {"open", "investigating", "closed", "archived"}
+
+
 class InvestigationUpdate(BaseModel):
     title: Optional[str] = Field(default=None, max_length=500)
     description: Optional[str] = None
     status: Optional[str] = None
     investigator_notes: Optional[str] = None
     assigned_to: Optional[str] = None
+    # Attribution fields — updated as evidence accumulates
+    attribution_level: Optional[int] = Field(default=None, ge=1, le=5)
+    confidence_scores: Optional[Dict[str, Any]] = None
+    source_indicators: Optional[List[Dict[str, Any]]] = None
+
+    @model_validator(mode="after")
+    def _validate_status(self) -> "InvestigationUpdate":
+        if self.status is not None and self.status not in INVESTIGATION_STATUSES:
+            raise ValueError(
+                f"status must be one of: {', '.join(sorted(INVESTIGATION_STATUSES))}"
+            )
+        return self
 
 
 class InvestigationResponse(BaseModel):
@@ -175,3 +190,22 @@ class CallbackEventResponse(BaseModel):
     received_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class CallbackClientDeactivateResponse(BaseModel):
+    id: str
+    is_active: bool
+    message: str
+
+
+class FindingUpdate(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=500)
+    description: Optional[str] = None
+    finding_type: Optional[str] = Field(
+        default=None,
+        pattern=r"^(observed_fact|inference|hypothesis|unknown)$",
+    )
+    category: Optional[str] = Field(default=None, max_length=100)
+    confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    evidence_references: Optional[List[str]] = None
+    supporting_data: Optional[Dict[str, Any]] = None

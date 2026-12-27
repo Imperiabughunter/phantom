@@ -30,7 +30,7 @@ class GatewayProbeResponse(BaseModel):
     decision: str  # routed_to_production | routed_to_decoy
     decoy_environment_id: str | None = None
     reason: str
-    simulated: bool = True
+    local_gateway: bool = True  # This endpoint is a local test gateway, not a live production ingress
 
 
 @router.post("/probe", response_model=GatewayProbeResponse)

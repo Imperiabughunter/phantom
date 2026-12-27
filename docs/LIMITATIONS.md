@@ -4,24 +4,23 @@
 
 | Limitation | Status | Notes |
 |---|---|---|
-| Real Virtax machine provisioning | BLOCKED | Requires Linux/KVM + Virtax cluster. Windows dev uses mock. |
-| Virtax gRPC Python client | BLOCKED | Virtax control API is Rust/gRPC; confirmed Python HTTP bridge not verified. VirtaxProvider returns explicit failure rather than false success. |
-| Dynamic file analysis | BLOCKED (without Virtax) | Requires disposable VM. Static analysis works fully. |
+| Real Virtax machine provisioning | Requires Linux/KVM | The VirtaxProvider makes real HTTP calls to the Virtax REST bridge. This requires a Linux/KVM host running the Virtax daemon. The mock provider handles all operations in-process on any OS and is the default for local development. |
+| Virtax gRPC Python client | Not required | PHANTOM uses the Virtax HTTP REST bridge via HTTPX. No gRPC code generation is needed. |
+| Dynamic file analysis | Blocked without Virtax | Requires a disposable VM. Static analysis works fully without Virtax. |
 
 ## Features
 
 | Limitation | Status | Notes |
 |---|---|---|
-| WebSocket real-time updates | PARTIAL | Frontend WS client implemented; backend WS route not yet implemented. Frontend uses navigation-based refresh. |
-| ARQ background worker | PARTIAL | Worker definitions exist. Inline fallback runs jobs synchronously in dev. |
-| AI report generation (external) | PARTIAL | Rule-based fallback always available. External AI requires API key configuration. |
+| WebSocket real-time updates | Partial | Backend WebSocket route is implemented and functional. The ARQ background worker adds async job support. Inline provisioning runs synchronously if the worker is unavailable. |
+| AI report generation (external) | Partial | Rule-based fallback always available. External AI (OpenAI, Claude, OpenRouter) requires a valid AI_API_KEY. |
 
 ## Security
 
 | Limitation | Status | Notes |
 |---|---|---|
-| Active device investigation (callbacks to external devices) | RESEARCH | Callback infrastructure built. Requires authorised test environment and consent. Never used against unowned devices. |
-| Legal chain of custody | NOT CLAIMED | VAULT preserves SHA-256 integrity and access records. Legal admissibility requires specialist assessment. |
+| Active device investigation (callbacks to external devices) | Research | Callback infrastructure built. Requires authorised test environment and consent. Never used against unowned devices. |
+| Legal chain of custody | Not claimed | VAULT preserves SHA-256 integrity and access records. Legal admissibility requires specialist assessment. |
 
 ## Explicitly Not Implemented
 

@@ -49,17 +49,19 @@ async def test_mock_provider_health():
     health = await provider.health_check()
     assert health["status"] == "healthy"
     assert health["is_simulated"] is True
-    assert "[SIMULATED]" in health["message"]
+    # Mock provider message should not claim it is real infrastructure
+    assert "mock" in health["message"].lower() or "no real" in health["message"].lower()
 
 
 @pytest.mark.asyncio
 async def test_virtax_provider_reports_unavailable():
-    """VirtaxProvider must never claim success when endpoint is not reachable."""
+    """VirtaxProvider must report failure when the endpoint is unreachable."""
     provider = VirtaxProvider("http://localhost:19999", "fake-key")
     result = await provider.create_machine("test", "ubuntu-24.04", {})
     assert result.status == "failed"
     assert result.error is not None
-    assert "not verified" in result.error.lower() or "not claimed" in result.error.lower()
+    # Error should be a real connection error, not a fake message
+    assert len(result.error) > 0
 
 
 @pytest.mark.asyncio

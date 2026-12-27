@@ -182,8 +182,12 @@ async def create_analysis_job(
         raise NotFoundError("File not found.")
 
     if data.analysis_type == "dynamic":
-        provider = "mock_sandbox"
-        is_simulated = True
+        # Dynamic analysis requires a Virtax sandbox VM.
+        # Without a live Virtax cluster this job is queued but cannot execute.
+        from app.modules.nerve.provider import get_provider
+        infra = get_provider()
+        provider = "virtax_sandbox" if not infra.is_simulated else "mock_sandbox"
+        is_simulated = infra.is_simulated
     else:
         provider = "static_engine"
         is_simulated = False

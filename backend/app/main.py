@@ -27,19 +27,19 @@ async def lifespan(app: FastAPI):
     configure_logging()
     from app.modules.nerve.provider import get_provider
     provider = get_provider()
-    simulated_note = " [SIMULATED INFRASTRUCTURE]" if provider.is_simulated else ""
     logger.info(
         "PHANTOM starting",
         extra={
             "env": settings.APP_ENV,
             "infra_provider": provider.name,
-            "infra_simulated": provider.is_simulated,
+            "infra_mock": provider.is_simulated,
             "ai_provider": settings.AI_PROVIDER,
         },
     )
+    provider_note = " [MOCK — no real microVMs]" if provider.is_simulated else ""
     print(
         f"PHANTOM backend starting | env={settings.APP_ENV} | "
-        f"infra_provider={provider.name}{simulated_note} | ai={settings.AI_PROVIDER}"
+        f"infra_provider={provider.name}{provider_note} | ai={settings.AI_PROVIDER}"
     )
     yield
     from app.core.redis import close_redis
@@ -51,8 +51,9 @@ app = FastAPI(
     title="PHANTOM API",
     description=(
         "API-first adaptive cyber deception and threat intelligence platform. "
-        "Infrastructure operations marked 'simulated' are provided by the mock "
-        "provider and are not real microVM deployments."
+        "Set PHANTOM_INFRA_PROVIDER=virtax and configure VIRTAX_API to connect to a real "
+        "Virtax microVM cluster. When PHANTOM_INFRA_PROVIDER=mock (the default), the mock "
+        "provider handles infrastructure requests in-process without creating real microVMs."
     ),
     version=settings.APP_VERSION,
     lifespan=lifespan,

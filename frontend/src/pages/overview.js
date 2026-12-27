@@ -28,7 +28,7 @@ export async function renderOverview(container) {
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem;margin-bottom:1.5rem">
           <div class="card">
             <div class="card-header"><span class="card-title">Infrastructure</span>
-              ${isSimulated ? '<span class="badge badge-simulated">⚠ SIMULATED</span>' : '<span class="badge badge-success">LIVE</span>'}
+              ${isSimulated ? '<span class="badge badge-simulated">MOCK</span>' : '<span class="badge badge-success">LIVE</span>'}
             </div>
             <div style="font-size:0.8125rem;color:var(--text-secondary)">
               Provider: <strong>${status?.infrastructure?.provider || '—'}</strong><br>

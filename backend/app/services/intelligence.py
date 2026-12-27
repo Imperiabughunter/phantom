@@ -17,12 +17,22 @@ from app.schemas.intelligence import ReportGenerateRequest
 
 # ── Provider abstraction ───────────────────────────────────────────────────────
 
+SYSTEM_PROMPT = (
+    "You are PHANTOM's threat intelligence analyst. Produce a structured incident "
+    "analysis grounded ONLY in the evidence provided. Do not invent observations. "
+    "Distinguish observed facts from inferences. If evidence is insufficient, say so. "
+    "Never attribute human identity from an IP address. "
+    "Return JSON with keys: executive_summary, incident_overview, observed_activity, "
+    "relevant_indicators, possible_techniques, mitre_mappings, evidence_references, "
+    "confidence (0-1 float), alternative_explanations, unknowns, recommended_actions."
+)
+
+
 class BaseAIProvider:
     name: str = "base"
     is_rule_based: bool = True
 
     def generate_report(self, evidence: dict[str, Any]) -> dict[str, Any]:
-        # Subclasses must override
         return RuleBasedProvider().generate_report(evidence)
 
 
@@ -63,7 +73,6 @@ class RuleBasedProvider(BaseAIProvider):
             elif et == "http_request" and "/admin" in str(e.get("destination", "")):
                 techniques.append({"technique_id": "T1087", "name": "Account Discovery",
                                    "evidence_ref": e.get("id")})
-        # Deduplicate by technique_id
         seen = set()
         deduped = []
         for t in techniques:
@@ -131,6 +140,7 @@ class RuleBasedProvider(BaseAIProvider):
 
 
 class OpenAIProvider(BaseAIProvider):
+    """Calls the OpenAI Chat Completions API (also compatible with OpenRouter)."""
     name = "openai"
     is_rule_based = False
 
@@ -140,46 +150,157 @@ class OpenAIProvider(BaseAIProvider):
         self.base_url = base_url or "https://api.openai.com/v1"
 
     def generate_report(self, evidence: dict[str, Any]) -> dict[str, Any]:
-        import httpx
+        try:
+            import openai as oai
+        except ImportError:
+            raise RuntimeError(
+                "openai package is not installed. Run: pip install openai>=1.35.0"
+            )
 
-        # Run rule-based first to have a structural skeleton
         skeleton = RuleBasedProvider().generate_report(evidence)
-
-        prompt = (
-            "You are PHANTOM's threat intelligence analyst. Produce a structured incident "
-            "analysis grounded ONLY in the evidence provided. Do not invent observations. "
-            "Distinguish observed facts from inferences. If evidence is insufficient, say so. "
-            "Never attribute human identity from an IP address. "
-            "Return JSON with keys: executive_summary, incident_overview, observed_activity, "
-            "relevant_indicators, possible_techniques, mitre_mappings, evidence_references, "
-            "confidence (0-1 float), alternative_explanations, unknowns, recommended_actions.\n\n"
+        user_prompt = (
             "EVIDENCE:\n" + json.dumps(evidence, default=str)[:60000]
         )
 
+        client = oai.OpenAI(api_key=self.api_key, base_url=self.base_url)
         try:
-            with httpx.Client(timeout=60.0) as client:
-                resp = client.post(
-                    f"{self.base_url}/chat/completions",
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={
-                        "model": self.model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "response_format": {"type": "json_object"},
-                    },
-                )
-                resp.raise_for_status()
-                content = resp.json()["choices"][0]["message"]["content"]
-                parsed = json.loads(content)
-                # Keep rule-based fallbacks for missing keys
-                merged = {**skeleton, **parsed}
-                return merged
+            resp = client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                response_format={"type": "json_object"},
+                timeout=60,
+            )
+            content = resp.choices[0].message.content
+            parsed = json.loads(content)
+            return {**skeleton, **parsed}
+        except oai.AuthenticationError as exc:
+            raise RuntimeError(f"OpenAI authentication failed: {exc}") from exc
+        except oai.RateLimitError as exc:
+            raise RuntimeError(f"OpenAI rate limit exceeded: {exc}") from exc
         except Exception as exc:
-            raise RuntimeError(f"AI provider call failed: {exc}") from exc
+            raise RuntimeError(f"OpenAI provider call failed: {exc}") from exc
+
+
+class OpenRouterProvider(BaseAIProvider):
+    """Calls the OpenRouter API using the OpenAI-compatible endpoint."""
+    name = "openrouter"
+    is_rule_based = False
+
+    def __init__(self, api_key: str, model: str, base_url: str | None = None):
+        self.api_key = api_key
+        self.model = model
+        # OpenRouter's OpenAI-compatible base URL
+        self.base_url = base_url or "https://openrouter.ai/api/v1"
+
+    def generate_report(self, evidence: dict[str, Any]) -> dict[str, Any]:
+        try:
+            import openai as oai
+        except ImportError:
+            raise RuntimeError(
+                "openai package is not installed. Run: pip install openai>=1.35.0"
+            )
+
+        skeleton = RuleBasedProvider().generate_report(evidence)
+        user_prompt = "EVIDENCE:\n" + json.dumps(evidence, default=str)[:60000]
+
+        client = oai.OpenAI(
+            api_key=self.api_key,
+            base_url=self.base_url,
+        )
+        try:
+            resp = client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                response_format={"type": "json_object"},
+                timeout=90,
+            )
+            content = resp.choices[0].message.content
+            parsed = json.loads(content)
+            return {**skeleton, **parsed}
+        except oai.AuthenticationError as exc:
+            raise RuntimeError(f"OpenRouter authentication failed: {exc}") from exc
+        except oai.RateLimitError as exc:
+            raise RuntimeError(f"OpenRouter rate limit exceeded: {exc}") from exc
+        except Exception as exc:
+            raise RuntimeError(f"OpenRouter provider call failed: {exc}") from exc
+
+
+class ClaudeProvider(BaseAIProvider):
+    """Calls the Anthropic Claude API."""
+    name = "claude"
+    is_rule_based = False
+
+    def __init__(self, api_key: str, model: str, base_url: str | None = None):
+        self.api_key = api_key
+        self.model = model or "claude-3-5-sonnet-20241022"
+        self.base_url = base_url  # optional override for Anthropic-compatible proxies
+
+    def generate_report(self, evidence: dict[str, Any]) -> dict[str, Any]:
+        try:
+            import anthropic
+        except ImportError:
+            raise RuntimeError(
+                "anthropic package is not installed. Run: pip install anthropic>=0.30.0"
+            )
+
+        skeleton = RuleBasedProvider().generate_report(evidence)
+        user_prompt = (
+            "EVIDENCE:\n" + json.dumps(evidence, default=str)[:60000]
+            + "\n\nReturn your analysis as a valid JSON object only."
+        )
+
+        kwargs: dict[str, Any] = {"api_key": self.api_key}
+        if self.base_url:
+            kwargs["base_url"] = self.base_url
+
+        client = anthropic.Anthropic(**kwargs)
+        try:
+            msg = client.messages.create(
+                model=self.model,
+                max_tokens=4096,
+                system=SYSTEM_PROMPT + " You MUST return only valid JSON.",
+                messages=[{"role": "user", "content": user_prompt}],
+                timeout=90,
+            )
+            # Extract the text block
+            raw = msg.content[0].text if msg.content else ""
+            # Claude may return JSON wrapped in markdown fences
+            raw = raw.strip()
+            if raw.startswith("```"):
+                raw = raw.split("```")[1]
+                if raw.startswith("json"):
+                    raw = raw[4:]
+            parsed = json.loads(raw.strip())
+            return {**skeleton, **parsed}
+        except anthropic.AuthenticationError as exc:
+            raise RuntimeError(f"Anthropic authentication failed: {exc}") from exc
+        except anthropic.RateLimitError as exc:
+            raise RuntimeError(f"Anthropic rate limit exceeded: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Claude returned non-JSON response: {exc}") from exc
+        except Exception as exc:
+            raise RuntimeError(f"Claude provider call failed: {exc}") from exc
 
 
 def get_ai_provider() -> BaseAIProvider:
-    if settings.AI_PROVIDER == "openai" and settings.AI_API_KEY:
-        return OpenAIProvider(settings.AI_API_KEY, settings.AI_MODEL, settings.AI_BASE_URL)
+    """Select the AI provider based on AI_PROVIDER setting."""
+    provider = settings.AI_PROVIDER.lower()
+    api_key = settings.AI_API_KEY
+    model = settings.AI_MODEL
+    base_url = settings.AI_BASE_URL or None
+
+    if provider == "openai" and api_key:
+        return OpenAIProvider(api_key, model, base_url)
+    if provider == "openrouter" and api_key:
+        return OpenRouterProvider(api_key, model, base_url)
+    if provider == "claude" and api_key:
+        return ClaudeProvider(api_key, model, base_url)
     return RuleBasedProvider()
 
 

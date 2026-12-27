@@ -76,20 +76,24 @@ async def provision_environment(
     db.add(env)
     await db.flush()
 
-    # Dispatch provisioning to background job
+    # Dispatch provisioning to background job via ARQ worker queue
     from app.workers.ghost_worker import provision_environment_job
     from app.core.redis import get_redis
-    import arq
-
-    redis = get_redis()
     try:
-        pool = arq.ArqRedis(redis)  # type: ignore[arg-type]
-        await pool.enqueue_job(
+        import arq
+        # ArqRedis requires a RedisSettings or pool, not a raw redis.asyncio client.
+        # Build an ArqRedis pool from the configured REDIS_URL.
+        from arq import create_pool as arq_create_pool
+        from arq.connections import RedisSettings
+        from app.core.config import settings as app_settings
+        arq_pool = await arq_create_pool(RedisSettings.from_dsn(app_settings.REDIS_URL))
+        await arq_pool.enqueue_job(
             "provision_environment_job",
             org_id, env.id, profile.id,
         )
+        await arq_pool.aclose()
     except Exception:
-        # If worker queue unavailable, run inline (dev mode)
+        # Worker queue unavailable — inline provisioning will run in the route handler
         pass
 
     await audit(db, "ghost.environment_provisioning", actor_type="user", actor_id=actor_id,

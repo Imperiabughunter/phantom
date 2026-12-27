@@ -112,7 +112,7 @@ NERVE exposes a `BaseProvider` abstract interface. Two implementations exist:
 - `MockProvider`: in-memory simulation of machine lifecycle. Used by default when `PHANTOM_INFRA_PROVIDER=mock`. Never claims to provision real infrastructure.
 - `VirtaxProvider`: communicates with a configured Virtax control API endpoint. Requires `VIRTAX_API` and `VIRTAX_API_KEY`. Only available on a Linux/KVM host that can reach a Virtax cluster.
 
-The application startup log clearly states which provider is active. Mock operations are labelled `[SIMULATED]` in all responses and UI.
+The application startup log clearly states which provider is active. Mock operations set `is_simulated=true` on all resource and operation records. Real Virtax operations set `is_simulated=false`.
 
 ## AI Provider Strategy
 

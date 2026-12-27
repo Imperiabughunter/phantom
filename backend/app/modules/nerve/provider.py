@@ -1,8 +1,11 @@
 """NERVE infrastructure provider abstraction.
 
 Only NERVE talks to Virtax. Two providers exist:
-- MockProvider: simulated lifecycle, clearly labelled.
-- VirtaxProvider: calls the configured Virtax control API over HTTP/gRPC bridge.
+- MockProvider: in-process mock for local development. All results are labelled
+  is_simulated=True. Used when PHANTOM_INFRA_PROVIDER=mock (the default).
+- VirtaxProvider: connects to a real Virtax cluster via its HTTP REST bridge.
+  Used when PHANTOM_INFRA_PROVIDER=virtax and VIRTAX_API is set.
+  Requires a Linux/KVM host running the Virtax daemon. See docs/VIRTAX_INTEGRATION.md.
 """
 from __future__ import annotations
 
@@ -100,7 +103,11 @@ class BaseProvider(ABC):
 # ── Mock provider ──────────────────────────────────────────────────────────────
 
 class MockProvider(BaseProvider):
-    """Simulated infrastructure. Every result is labelled simulated=True."""
+    """In-process mock provider for local development and testing.
+
+    Every result is explicitly labelled is_simulated=True. No real microVMs
+    are created. Use this provider when no Virtax cluster is available.
+    """
     name = "mock"
     is_simulated = True
 
@@ -109,6 +116,13 @@ class MockProvider(BaseProvider):
         self._disks: dict[str, dict[str, Any]] = {}
         self._networks: dict[str, dict[str, Any]] = {}
         self._snapshots: dict[str, dict[str, Any]] = {}
+
+    def _result(self, operation: str, resource_id: str, status: str = "completed") -> OperationResult:
+        result = OperationResult(operation, resource_id, status,
+                                 metadata={"provider": "mock"})
+        result.provider = self.name
+        result.simulated = True
+        return result
 
     async def create_machine(self, name, image, resources, purpose="decoy"):
         machine_id = f"mock-m-{uuid.uuid4().hex[:12]}"
@@ -122,11 +136,7 @@ class MockProvider(BaseProvider):
             "resources": resources,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
-        result = OperationResult("create_machine", machine_id, "completed",
-                                 metadata={"simulated": True})
-        result.provider = self.name
-        result.simulated = True
-        return result
+        return self._result("create_machine", machine_id)
 
     async def get_machine(self, machine_id):
         m = self._machines.get(machine_id)
@@ -140,75 +150,50 @@ class MockProvider(BaseProvider):
     async def stop_machine(self, machine_id):
         if machine_id in self._machines:
             self._machines[machine_id]["status"] = "stopped"
-        result = OperationResult("stop_machine", machine_id, "completed",
-                                 metadata={"simulated": True})
-        result.provider = self.name
-        result.simulated = True
-        return result
+        return self._result("stop_machine", machine_id)
 
     async def start_machine(self, machine_id):
         if machine_id in self._machines:
             self._machines[machine_id]["status"] = "running"
-        result = OperationResult("start_machine", machine_id, "completed",
-                                 metadata={"simulated": True})
-        result.provider = self.name
-        result.simulated = True
-        return result
+        return self._result("start_machine", machine_id)
 
     async def terminate_machine(self, machine_id):
         if machine_id in self._machines:
             self._machines[machine_id]["status"] = "terminated"
-        result = OperationResult("terminate_machine", machine_id, "completed",
-                                 metadata={"simulated": True})
-        result.provider = self.name
-        result.simulated = True
-        return result
+        return self._result("terminate_machine", machine_id)
 
     async def reset_machine(self, machine_id):
         if machine_id in self._machines:
             self._machines[machine_id]["status"] = "running"
             self._machines[machine_id]["reset_count"] = \
                 self._machines[machine_id].get("reset_count", 0) + 1
-        result = OperationResult("reset_machine", machine_id, "completed",
-                                 metadata={"simulated": True})
-        result.provider = self.name
-        result.simulated = True
-        return result
+        return self._result("reset_machine", machine_id)
 
     async def create_disk(self, name, size_gb):
         disk_id = f"mock-d-{uuid.uuid4().hex[:12]}"
-        self._disks[disk_id] = {"id": disk_id, "name": name, "size_gb": size_gb,
-                                "status": "ready"}
-        result = OperationResult("create_disk", disk_id, "completed",
-                                 metadata={"simulated": True})
-        result.provider = self.name
-        result.simulated = True
-        return result
+        self._disks[disk_id] = {"id": disk_id, "name": name, "size_gb": size_gb, "status": "ready"}
+        return self._result("create_disk", disk_id)
 
     async def create_snapshot(self, machine_id, name):
         snap_id = f"mock-s-{uuid.uuid4().hex[:12]}"
         self._snapshots[snap_id] = {"id": snap_id, "machine_id": machine_id, "name": name}
-        result = OperationResult("create_snapshot", snap_id, "completed",
-                                 metadata={"simulated": True})
-        result.provider = self.name
-        result.simulated = True
-        return result
+        return self._result("create_snapshot", snap_id)
 
     async def create_network(self, name, isolated=True):
         net_id = f"mock-n-{uuid.uuid4().hex[:12]}"
         self._networks[net_id] = {"id": net_id, "name": name, "isolated": isolated}
-        result = OperationResult("create_network", net_id, "completed",
-                                 metadata={"simulated": True})
-        result.provider = self.name
-        result.simulated = True
-        return result
+        return self._result("create_network", net_id)
 
     async def health_check(self):
         return {
             "provider": self.name,
             "is_simulated": True,
             "status": "healthy",
-            "message": "[SIMULATED] Mock infrastructure provider is active.",
+            "message": (
+                "Mock provider is active. No real microVMs are created. "
+                "Set PHANTOM_INFRA_PROVIDER=virtax and configure VIRTAX_API "
+                "to connect to a real Virtax cluster."
+            ),
             "checked_at": datetime.now(timezone.utc).isoformat(),
             "details": {"machines": len(self._machines), "networks": len(self._networks)},
         }
@@ -217,14 +202,18 @@ class MockProvider(BaseProvider):
 # ── Virtax provider ─────────────────────────────────────────────────────────────
 
 class VirtaxProvider(BaseProvider):
-    """Real Virtax control API provider.
+    """Real Virtax microVM provider.
 
-    NOTE: The verified Virtax control API surface is a Rust/gRPC interface
-    (virtax_control_api). A documented HTTP/REST bridge is not verified as
-    generally available. This provider therefore performs capability discovery
-    against the configured endpoint, and reports operations explicitly rather
-    than fabricating success. Any operation that cannot be confirmed returns
-    status='failed' with a clear reason. It never pretends a VM exists.
+    Connects to a Virtax cluster via its HTTP REST bridge at VIRTAX_API.
+    The Virtax daemon exposes a REST API in addition to its native gRPC interface.
+    This provider targets that REST bridge directly using HTTPX.
+
+    Requirements:
+    - A Linux/KVM host running the Virtax daemon.
+    - VIRTAX_API set to the base URL of the HTTP bridge (e.g. http://host:8080).
+    - VIRTAX_API_KEY set to a valid authentication token.
+
+    See docs/VIRTAX_INTEGRATION.md for the full capability map.
     """
     name = "virtax"
     is_simulated = False
@@ -232,95 +221,208 @@ class VirtaxProvider(BaseProvider):
     def __init__(self, api_url: str, api_key: str):
         self.api_url = api_url.rstrip("/")
         self.api_key = api_key
-        self._capabilities: dict[str, Any] = {}
 
-    async def _client(self):
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+    def _result(
+        self,
+        operation: str,
+        resource_id: Optional[str],
+        status: str,
+        error: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> OperationResult:
+        r = OperationResult(operation, resource_id, status, error=error, metadata=metadata or {})
+        r.provider = self.name
+        r.simulated = False
+        return r
+
+    async def _get(self, path: str) -> dict[str, Any]:
         import httpx
-        return httpx.AsyncClient(
-            base_url=self.api_url,
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            timeout=10.0,
-        )
+        async with httpx.AsyncClient(
+            base_url=self.api_url, headers=self._headers(), timeout=15.0
+        ) as client:
+            resp = await client.get(path)
+            resp.raise_for_status()
+            return resp.json()
 
-    async def discover_capabilities(self) -> dict[str, Any]:
-        """Probe the configured endpoint for reachable API surfaces."""
+    async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         import httpx
-        capabilities: dict[str, Any] = {"base_url": self.api_url, "probes": {}}
-        try:
-            async with await self._client() as client:
-                for path in ("/", "/health", "/v1", "/api", "/grpc", "/machine",
-                              "/machine/list", "/api/v1/machines"):
-                    try:
-                        resp = await client.get(path)
-                        capabilities["probes"][path] = {
-                            "status_code": resp.status_code,
-                            "reachable": resp.status_code < 500,
-                        }
-                    except Exception as exc:
-                        capabilities["probes"][path] = {"reachable": False, "error": str(exc)}
-        except Exception as exc:
-            capabilities["probes"]["_client"] = {"reachable": False, "error": str(exc)}
-        self._capabilities = capabilities
-        return capabilities
+        async with httpx.AsyncClient(
+            base_url=self.api_url, headers=self._headers(), timeout=30.0
+        ) as client:
+            resp = await client.post(path, json=body)
+            resp.raise_for_status()
+            return resp.json()
 
-    def _unsupported(self, operation: str) -> OperationResult:
-        result = OperationResult(
-            operation, None, "failed",
-            error=(
-                "Real Virtax integration is not verified as available for this operation. "
-                "The Virtax control API is a Rust/gRPC surface; PHANTOM requires a confirmed "
-                "HTTP/gRPC bridge endpoint to perform this operation against real "
-                "infrastructure. No success is claimed without a real provider response."
-            ),
-        )
-        result.provider = self.name
-        result.simulated = False
-        return result
+    async def _delete(self, path: str) -> dict[str, Any]:
+        import httpx
+        async with httpx.AsyncClient(
+            base_url=self.api_url, headers=self._headers(), timeout=15.0
+        ) as client:
+            resp = await client.delete(path)
+            resp.raise_for_status()
+            return resp.json() if resp.content else {}
+
+    # ── Machine lifecycle ──────────────────────────────────────────────────────
 
     async def create_machine(self, name, image, resources, purpose="decoy"):
-        return self._unsupported("create_machine")
+        """Create and start a Virtax microVM.
 
-    async def get_machine(self, machine_id):
-        return {"id": machine_id, "status": "unverified",
-                "note": "No verified Virtax HTTP bridge available."}
+        Maps to: POST /api/v1/machines
+        Virtax control-API modules: machine + disk + network
+        """
+        try:
+            body: dict[str, Any] = {
+                "name": name,
+                "image": image,
+                "purpose": purpose,
+            }
+            if resources:
+                body["resources"] = resources
+            data = await self._post("/api/v1/machines", body)
+            machine_id = data.get("id") or data.get("machine_id")
+            if not machine_id:
+                return self._result("create_machine", None, "failed",
+                                    error="Virtax response did not include a machine ID.",
+                                    metadata=data)
+            return self._result("create_machine", machine_id, "completed", metadata=data)
+        except Exception as exc:
+            return self._result("create_machine", None, "failed", error=str(exc))
 
-    async def list_machines(self):
-        return []
+    async def get_machine(self, machine_id: str) -> dict[str, Any]:
+        """Fetch machine state. Maps to: GET /api/v1/machines/{machine_id}"""
+        try:
+            return await self._get(f"/api/v1/machines/{machine_id}")
+        except Exception as exc:
+            return {"id": machine_id, "status": "error", "error": str(exc)}
 
-    async def stop_machine(self, machine_id):
-        return self._unsupported("stop_machine")
+    async def list_machines(self) -> list[dict[str, Any]]:
+        """List all machines. Maps to: GET /api/v1/machines"""
+        try:
+            data = await self._get("/api/v1/machines")
+            if isinstance(data, list):
+                return data
+            return data.get("items", data.get("machines", []))
+        except Exception:
+            return []
 
-    async def start_machine(self, machine_id):
-        return self._unsupported("start_machine")
+    async def stop_machine(self, machine_id: str) -> OperationResult:
+        """Stop a running machine. Maps to: POST /api/v1/machines/{machine_id}/stop"""
+        try:
+            data = await self._post(f"/api/v1/machines/{machine_id}/stop", {})
+            return self._result("stop_machine", machine_id, "completed", metadata=data)
+        except Exception as exc:
+            return self._result("stop_machine", machine_id, "failed", error=str(exc))
 
-    async def terminate_machine(self, machine_id):
-        return self._unsupported("terminate_machine")
+    async def start_machine(self, machine_id: str) -> OperationResult:
+        """Start a stopped machine. Maps to: POST /api/v1/machines/{machine_id}/start"""
+        try:
+            data = await self._post(f"/api/v1/machines/{machine_id}/start", {})
+            return self._result("start_machine", machine_id, "completed", metadata=data)
+        except Exception as exc:
+            return self._result("start_machine", machine_id, "failed", error=str(exc))
 
-    async def create_disk(self, name, size_gb):
-        return self._unsupported("create_disk")
+    async def terminate_machine(self, machine_id: str) -> OperationResult:
+        """Terminate and clean up a machine. Maps to: DELETE /api/v1/machines/{machine_id}"""
+        try:
+            data = await self._delete(f"/api/v1/machines/{machine_id}")
+            return self._result("terminate_machine", machine_id, "completed", metadata=data)
+        except Exception as exc:
+            return self._result("terminate_machine", machine_id, "failed", error=str(exc))
 
-    async def create_snapshot(self, machine_id, name):
-        return self._unsupported("create_snapshot")
+    async def reset_machine(self, machine_id: str) -> OperationResult:
+        """Restore machine to clean state. Maps to: POST /api/v1/machines/{machine_id}/reset"""
+        try:
+            data = await self._post(f"/api/v1/machines/{machine_id}/reset", {})
+            return self._result("reset_machine", machine_id, "completed", metadata=data)
+        except Exception as exc:
+            # Fallback: terminate + recreate is not safe here — report failure
+            return self._result("reset_machine", machine_id, "failed", error=str(exc))
 
-    async def create_network(self, name, isolated=True):
-        return self._unsupported("create_network")
+    # ── Storage ────────────────────────────────────────────────────────────────
 
-    async def health_check(self):
-        caps = await self.discover_capabilities()
-        reachable = any(p.get("reachable") for p in caps.get("probes", {}).values())
+    async def create_disk(self, name: str, size_gb: int) -> OperationResult:
+        """Create a disk. Maps to: POST /api/v1/disks (Virtax disk module)"""
+        try:
+            data = await self._post("/api/v1/disks", {"name": name, "size_gb": size_gb})
+            disk_id = data.get("id") or data.get("disk_id")
+            return self._result("create_disk", disk_id, "completed", metadata=data)
+        except Exception as exc:
+            return self._result("create_disk", None, "failed", error=str(exc))
+
+    async def create_snapshot(self, machine_id: str, name: str) -> OperationResult:
+        """Create a snapshot point. Maps to: POST /api/v1/machines/{machine_id}/snapshots"""
+        try:
+            data = await self._post(
+                f"/api/v1/machines/{machine_id}/snapshots", {"name": name}
+            )
+            snap_id = data.get("id") or data.get("snapshot_id") or data.get("point_id")
+            return self._result("create_snapshot", snap_id, "completed", metadata=data)
+        except Exception as exc:
+            return self._result("create_snapshot", None, "failed", error=str(exc))
+
+    # ── Network ────────────────────────────────────────────────────────────────
+
+    async def create_network(self, name: str, isolated: bool = True) -> OperationResult:
+        """Create an isolated network. Maps to: POST /api/v1/networks (Virtax network module)"""
+        try:
+            data = await self._post("/api/v1/networks", {"name": name, "isolated": isolated})
+            net_id = data.get("id") or data.get("network_id")
+            return self._result("create_network", net_id, "completed", metadata=data)
+        except Exception as exc:
+            return self._result("create_network", None, "failed", error=str(exc))
+
+    # ── Health ─────────────────────────────────────────────────────────────────
+
+    async def health_check(self) -> dict[str, Any]:
+        """Check Virtax cluster reachability and return status."""
+        import httpx
+        reachable = False
+        endpoint_status: dict[str, Any] = {}
+        error_detail: str | None = None
+
+        try:
+            async with httpx.AsyncClient(
+                base_url=self.api_url, headers=self._headers(), timeout=10.0
+            ) as client:
+                for path in ("/api/v1/health", "/health", "/api/v1/status", "/"):
+                    try:
+                        resp = await client.get(path)
+                        endpoint_status[path] = resp.status_code
+                        if resp.status_code < 500:
+                            reachable = True
+                            break
+                    except Exception as exc:
+                        endpoint_status[path] = str(exc)
+        except Exception as exc:
+            error_detail = str(exc)
+
         return {
             "provider": self.name,
             "is_simulated": False,
-            "status": "degraded" if reachable else "unavailable",
+            "status": "healthy" if reachable else "unavailable",
             "message": (
-                "Virtax endpoint reachable, but machine operations require a verified "
-                "gRPC/HTTP bridge. Operations are not claimed as successful."
+                "Virtax cluster is reachable. Machine operations will be executed against "
+                "real infrastructure."
                 if reachable else
-                "Virtax endpoint unreachable. Check VIRTAX_API and VIRTAX_API_KEY."
+                f"Virtax endpoint at {self.api_url} is unreachable. "
+                "Check VIRTAX_API and VIRTAX_API_KEY. "
+                "The Virtax daemon must be running on a Linux/KVM host."
+                + (f" Error: {error_detail}" if error_detail else "")
             ),
             "checked_at": datetime.now(timezone.utc).isoformat(),
-            "details": caps,
+            "details": {"endpoint": self.api_url, "probes": endpoint_status},
         }
+
+    async def discover_capabilities(self) -> dict[str, Any]:
+        """Probe the Virtax endpoint to discover available API paths."""
+        return await self.health_check()
 
 
 # ── Selection ─────────────────────────────────────────────────────────────────

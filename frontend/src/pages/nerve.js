@@ -36,7 +36,7 @@ export async function renderNerve(container) {
             <div class="text-muted" style="font-size:0.7rem;text-transform:uppercase;letter-spacing:0.05em">Status</div>
             ${statusBadge(h.status)}
           </div>
-          ${isSimulated ? '<span class="badge badge-simulated">⚠ SIMULATED INFRASTRUCTURE</span>' : '<span class="badge badge-success">LIVE INFRASTRUCTURE</span>'}
+          ${isSimulated ? '<span class="badge badge-simulated">MOCK</span>' : '<span class="badge badge-success">LIVE INFRASTRUCTURE</span>'}
           <div class="text-muted" style="font-size:0.8125rem;flex:1">${h.message}</div>
         </div>`
     } catch (e) {
@@ -90,7 +90,7 @@ async function loadResources(c) {
       <tbody>${items.map(r => `<tr>
         <td>${r.name}</td>
         <td>${r.resource_type}</td>
-        <td>${r.provider} ${r.is_simulated ? '<span class="badge badge-simulated">SIM</span>' : ''}</td>
+        <td>${r.provider} ${r.is_simulated ? '<span class="badge badge-simulated">MOCK</span>' : ''}</td>
         <td>${statusBadge(r.status)}</td>
         <td>${r.purpose}</td>
         <td class="text-mono">${r.provider_id ? r.provider_id.slice(0, 16) + '…' : '—'}</td>
@@ -113,7 +113,7 @@ async function loadOperations(c) {
       <tbody>${items.map(o => `<tr>
         <td class="text-mono">${o.operation}</td>
         <td>${statusBadge(o.status)}</td>
-        <td>${o.provider} ${o.is_simulated ? '<span class="badge badge-simulated">SIM</span>' : ''}</td>
+        <td>${o.provider} ${o.is_simulated ? '<span class="badge badge-simulated">MOCK</span>' : ''}</td>
         <td>${o.duration_ms ? o.duration_ms.toFixed(0) + 'ms' : '—'}</td>
         <td class="text-danger" style="max-width:200px;overflow:hidden;text-overflow:ellipsis">${o.error_message ? o.error_message.slice(0, 60) : '—'}</td>
         <td>${formatRelative(o.completed_at)}</td>

@@ -52,9 +52,14 @@ class Settings(BaseSettings):
 
     # AI
     AI_PROVIDER: str = "rule_based"
+    # Options: rule_based | openai | claude | openrouter
     AI_API_KEY: str = ""
     AI_MODEL: str = "gpt-4o"
+    # OpenAI default; for Claude use e.g. claude-3-5-sonnet-20241022
+    # For OpenRouter use e.g. openai/gpt-4o or anthropic/claude-3-5-sonnet
     AI_BASE_URL: str = ""
+    # Leave blank to use provider default; set for OpenRouter (https://openrouter.ai/api/v1)
+    # or Anthropic-compatible proxies
 
     # File storage
     UPLOAD_DIR: str = "./uploads"

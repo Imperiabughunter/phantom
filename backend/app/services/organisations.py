@@ -37,6 +37,10 @@ async def create_organisation(
     db.add(membership)
     await db.flush()
 
+    # Seed default detection rules so SENTINEL can score events immediately
+    from app.services.sentinel import ensure_system_rules
+    await ensure_system_rules(db, org.id)
+
     await audit(db, "organisation.created", actor_type="user", actor_id=owner.id,
                 organisation_id=org.id, target_type="organisation", target_id=org.id,
                 ip_address=ip)

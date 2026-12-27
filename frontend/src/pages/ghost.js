@@ -65,7 +65,7 @@ async function loadEnvironments(c) {
         <tbody>${envs.map(env => `<tr>
           <td class="text-mono" style="font-size:0.75rem">${env.id.slice(0,12)}…</td>
           <td>${env.profile_id.slice(0,8)}…</td>
-          <td>${env.provider} ${env.is_simulated ? '<span class="badge badge-simulated">SIM</span>' : ''}</td>
+          <td>${env.provider} ${env.is_simulated ? '<span class="badge badge-simulated">MOCK</span>' : ''}</td>
           <td>${statusBadge(env.status)}</td>
           <td class="text-mono">${env.ip_address || '—'}</td>
           <td>${env.session_count}</td>
@@ -188,8 +188,10 @@ function showProvisionModal(profiles, onDone) {
     title: 'Provision Decoy Environment',
     body: `
       <div class="research-banner">
-        <strong>⚠ Infrastructure note:</strong> Environments provisioned through the
-        mock provider are simulated. Real microVM provisioning requires a configured Virtax environment.
+        <strong>Infrastructure note:</strong> When <code>PHANTOM_INFRA_PROVIDER=mock</code>
+        (the default), environments are provisioned in-process with no real microVMs.
+        Set <code>PHANTOM_INFRA_PROVIDER=virtax</code> and configure <code>VIRTAX_API</code>
+        to provision real microVMs on a Virtax cluster.
       </div>
       <div class="form-group"><label class="form-label">Select Profile *</label>
         <select class="form-select" id="env-profile">
@@ -201,7 +203,7 @@ function showProvisionModal(profiles, onDone) {
         const env = await ghost.createEnvironment({
           profile_id: document.getElementById('env-profile').value,
         })
-        toast.success(`Environment ${env.id.slice(0, 8)}… provisioned (${env.provider}${env.is_simulated ? ' — SIMULATED' : ''}).`)
+        toast.success(`Environment ${env.id.slice(0, 8)}… provisioned (${env.provider}${env.is_simulated ? ' — mock provider' : ''}).`)
         closeModal()
         onDone()
       } catch (e) { toast.error(e.message) }

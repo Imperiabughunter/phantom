@@ -226,6 +226,26 @@ SECRET_KEY=<64+ char random string>
 PHANTOM_INFRA_PROVIDER=mock
 ```
 
+**AI provider (optional — rule-based fallback works without any key):**
+
+```
+# OpenAI
+AI_PROVIDER=openai
+AI_API_KEY=sk-...
+AI_MODEL=gpt-4o
+
+# Claude (Anthropic)
+AI_PROVIDER=claude
+AI_API_KEY=sk-ant-...
+AI_MODEL=claude-3-5-sonnet-20241022
+
+# OpenRouter (access to many models via one key)
+AI_PROVIDER=openrouter
+AI_API_KEY=sk-or-...
+AI_MODEL=openai/gpt-4o        # or anthropic/claude-3-5-sonnet, etc.
+AI_BASE_URL=https://openrouter.ai/api/v1
+```
+
 See `.env.example` for all options.
 
 ---
@@ -393,7 +413,7 @@ cluster. Windows development uses the mock provider by default.
 | Behaviour | Mock Provider | Real Virtax Provider |
 |---|---|---|
 | Machine provisioning | Simulated in-memory | Calls Virtax control API |
-| Response labelling | `[SIMULATED]` in all responses | Real operation result |
+| Response labelling | `is_simulated=true` on all records | Real operation result, `is_simulated=false` |
 | Available on Windows | Yes | No (requires Linux/KVM) |
 | Configuration | `PHANTOM_INFRA_PROVIDER=mock` | `PHANTOM_INFRA_PROVIDER=virtax` |
 

@@ -6,7 +6,6 @@ SQLAlchemy's render_as_batch + type override at engine level.
 """
 from __future__ import annotations
 
-import asyncio
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient, ASGITransport
@@ -70,10 +69,10 @@ async def _override_get_db():
 
 
 @pytest.fixture(scope="session")
-def event_loop():
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
+def event_loop_policy():
+    """Use default asyncio event loop policy for the test session."""
+    import asyncio
+    return asyncio.DefaultEventLoopPolicy()
 
 
 @pytest_asyncio.fixture(scope="function")

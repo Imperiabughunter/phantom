@@ -1,0 +1,210 @@
+import { ghost } from '../services/api.js'
+import { formatRelative, statusBadge } from '../utils/formatters.js'
+import { toast } from '../utils/notifications.js'
+import { showModal, closeModal } from '../components/modal.js'
+
+export async function renderGhost(container) {
+  container.innerHTML = `
+    <div class="page-header">
+      <div><h2>GHOST</h2><div class="subtitle">Cyber deception orchestration</div></div>
+      <div style="display:flex;gap:0.5rem">
+        <button class="btn btn-secondary btn-sm" id="ghost-refresh">↻ Refresh</button>
+        <button class="btn btn-primary btn-sm" id="create-profile-btn">+ New Profile</button>
+      </div>
+    </div>
+    <div class="tabs">
+      <div class="tab active" data-tab="environments">Environments</div>
+      <div class="tab" data-tab="profiles">Profiles</div>
+      <div class="tab" data-tab="sessions">Sessions</div>
+    </div>
+    <div id="ghost-content"></div>`
+
+  let activeTab = 'environments'
+
+  async function loadTab(tab) {
+    activeTab = tab
+    const c = document.getElementById('ghost-content')
+    c.innerHTML = `<div class="skeleton" style="height:200px;border-radius:8px"></div>`
+    if (tab === 'environments') await loadEnvironments(c)
+    else if (tab === 'profiles') await loadProfiles(c)
+    else await loadSessions(c)
+  }
+
+  container.querySelectorAll('.tab').forEach(t => {
+    t.addEventListener('click', () => {
+      container.querySelectorAll('.tab').forEach(x => x.classList.remove('active'))
+      t.classList.add('active')
+      loadTab(t.dataset.tab)
+    })
+  })
+
+  document.getElementById('ghost-refresh')?.addEventListener('click', () => loadTab(activeTab))
+  document.getElementById('create-profile-btn')?.addEventListener('click', () =>
+    showCreateProfileModal(() => loadTab('profiles'))
+  )
+  await loadTab('environments')
+}
+
+async function loadEnvironments(c) {
+  try {
+    const [envData, profData] = await Promise.all([ghost.listEnvironments(), ghost.listProfiles()])
+    const envs = envData.items || []
+    const profiles = profData.items || []
+
+    c.innerHTML = `
+      <div style="display:flex;justify-content:flex-end;margin-bottom:1rem">
+        <button class="btn btn-primary btn-sm" id="provision-env-btn">+ Provision Environment</button>
+      </div>
+      ${!envs.length ? `<div class="empty-state">
+        <div class="empty-state-icon">🛡</div>
+        <div class="empty-state-title">No decoy environments running.</div>
+        <div class="empty-state-desc">Create a profile then provision an environment.</div>
+      </div>` :
+      `<div class="table-container"><table>
+        <thead><tr><th>ID</th><th>Profile</th><th>Provider</th><th>Status</th><th>IP Address</th><th>Sessions</th><th>Actions</th></tr></thead>
+        <tbody>${envs.map(env => `<tr>
+          <td class="text-mono" style="font-size:0.75rem">${env.id.slice(0,12)}…</td>
+          <td>${env.profile_id.slice(0,8)}…</td>
+          <td>${env.provider} ${env.is_simulated ? '<span class="badge badge-simulated">SIM</span>' : ''}</td>
+          <td>${statusBadge(env.status)}</td>
+          <td class="text-mono">${env.ip_address || '—'}</td>
+          <td>${env.session_count}</td>
+          <td style="display:flex;gap:4px">
+            ${env.status === 'running' ? `
+              <button class="btn btn-secondary btn-sm" data-reset="${env.id}">Reset</button>
+              <button class="btn btn-danger btn-sm" data-terminate="${env.id}">Terminate</button>` : ''}
+          </td>
+        </tr>`).join('')}</tbody>
+      </table></div>`}
+
+      <div id="env-actions-feedback"></div>`
+
+    c.querySelector('#provision-env-btn')?.addEventListener('click', () =>
+      showProvisionModal(profiles, () => loadEnvironments(c))
+    )
+    c.querySelectorAll('[data-reset]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true
+        try { await ghost.resetEnvironment(btn.dataset.reset); toast.success('Reset initiated.'); loadEnvironments(c) }
+        catch (e) { toast.error(e.message); btn.disabled = false }
+      })
+    })
+    c.querySelectorAll('[data-terminate]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (!confirm('Terminate this environment?')) return
+        btn.disabled = true
+        try { await ghost.terminateEnvironment(btn.dataset.terminate); toast.success('Terminated.'); loadEnvironments(c) }
+        catch (e) { toast.error(e.message); btn.disabled = false }
+      })
+    })
+  } catch (e) { toast.error(e.message) }
+}
+
+async function loadProfiles(c) {
+  try {
+    const data = await ghost.listProfiles()
+    const profiles = data.items || []
+    if (!profiles.length) {
+      c.innerHTML = `<div class="empty-state"><div class="empty-state-title">No decoy profiles. Create one to get started.</div></div>`
+      return
+    }
+    c.innerHTML = `<div class="table-container"><table>
+      <thead><tr><th>Name</th><th>Type</th><th>OS Image</th><th>Egress</th><th>Lifetime</th><th>Created</th></tr></thead>
+      <tbody>${profiles.map(p => `<tr>
+        <td><strong>${p.name}</strong></td>
+        <td><span class="badge badge-info">${p.environment_type}</span></td>
+        <td class="text-mono">${p.os_image}</td>
+        <td>${p.egress_policy}</td>
+        <td>${p.lifetime_minutes}m</td>
+        <td>${formatRelative(p.created_at)}</td>
+      </tr>`).join('')}</tbody>
+    </table></div>`
+  } catch (e) { toast.error(e.message) }
+}
+
+async function loadSessions(c) {
+  try {
+    const data = await ghost.listSessions()
+    const sessions = data.items || []
+    if (!sessions.length) {
+      c.innerHTML = `<div class="empty-state"><div class="empty-state-title">No decoy sessions recorded.</div></div>`
+      return
+    }
+    c.innerHTML = `<div class="table-container"><table>
+      <thead><tr><th>Source IP</th><th>Protocol</th><th>Status</th><th>Activities</th><th>Duration</th><th>Started</th></tr></thead>
+      <tbody>${sessions.map(s => `<tr>
+        <td class="text-mono">${s.source_ip}</td>
+        <td>${s.protocol}</td>
+        <td>${statusBadge(s.status)}</td>
+        <td>${s.activity_count}</td>
+        <td>${s.duration_seconds ? s.duration_seconds + 's' : '—'}</td>
+        <td>${formatRelative(s.created_at)}</td>
+      </tr>`).join('')}</tbody>
+    </table></div>`
+  } catch (e) { toast.error(e.message) }
+}
+
+function showCreateProfileModal(onDone) {
+  showModal({
+    title: 'Create Decoy Profile',
+    body: `
+      <div class="form-group"><label class="form-label">Name *</label>
+        <input class="form-input" id="prof-name" placeholder="Web Application Decoy" /></div>
+      <div class="form-group"><label class="form-label">Environment Type</label>
+        <select class="form-select" id="prof-type">
+          <option>web_app</option><option>api_server</option>
+          <option>database</option><option>ssh_server</option><option>custom</option>
+        </select></div>
+      <div class="form-group"><label class="form-label">Egress Policy</label>
+        <select class="form-select" id="prof-egress">
+          <option value="blocked">blocked (recommended)</option>
+          <option value="monitored">monitored</option>
+        </select></div>
+      <div class="form-group"><label class="form-label">Lifetime (minutes)</label>
+        <input class="form-input" id="prof-lifetime" type="number" value="120" min="5" max="1440" /></div>`,
+    confirmLabel: 'Create',
+    onConfirm: async () => {
+      const name = document.getElementById('prof-name').value.trim()
+      if (!name) { toast.error('Name is required.'); return }
+      try {
+        await ghost.createProfile({
+          name,
+          environment_type: document.getElementById('prof-type').value,
+          egress_policy: document.getElementById('prof-egress').value.split(' ')[0],
+          cleanup_policy: 'terminate',
+          lifetime_minutes: parseInt(document.getElementById('prof-lifetime').value) || 120,
+        })
+        toast.success('Profile created.')
+        closeModal()
+        onDone()
+      } catch (e) { toast.error(e.message) }
+    },
+  })
+}
+
+function showProvisionModal(profiles, onDone) {
+  if (!profiles.length) { toast.warning('Create a decoy profile first.'); return }
+  showModal({
+    title: 'Provision Decoy Environment',
+    body: `
+      <div class="research-banner">
+        <strong>⚠ Infrastructure note:</strong> Environments provisioned through the
+        mock provider are simulated. Real microVM provisioning requires a configured Virtax environment.
+      </div>
+      <div class="form-group"><label class="form-label">Select Profile *</label>
+        <select class="form-select" id="env-profile">
+          ${profiles.map(p => `<option value="${p.id}">${p.name} (${p.environment_type})</option>`).join('')}
+        </select></div>`,
+    confirmLabel: 'Provision',
+    onConfirm: async () => {
+      try {
+        const env = await ghost.createEnvironment({
+          profile_id: document.getElementById('env-profile').value,
+        })
+        toast.success(`Environment ${env.id.slice(0, 8)}… provisioned (${env.provider}${env.is_simulated ? ' — SIMULATED' : ''}).`)
+        closeModal()
+        onDone()
+      } catch (e) { toast.error(e.message) }
+    },
+  })
+}

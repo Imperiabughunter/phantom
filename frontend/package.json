@@ -1,0 +1,14 @@
+{
+  "name": "phantom-console",
+  "version": "0.1.0",
+  "description": "PHANTOM Developer Console — vanilla JS, Vite",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "vite": "^5.3.1"
+  }
+}

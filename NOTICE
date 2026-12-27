@@ -1,0 +1,23 @@
+PHANTOM
+Copyright (c) 2026 PHANTOM Contributors
+
+This product includes software developed by third parties.
+
+Third-party components included or referenced:
+
+- FastAPI (MIT) - https://fastapi.tiangolo.com
+- SQLAlchemy (MIT) - https://sqlalchemy.org
+- Alembic (MIT) - https://alembic.sqlalchemy.org
+- Pydantic (MIT) - https://docs.pydantic.dev
+- HTTPX (BSD-3-Clause) - https://www.python-httpx.org
+- python-jose (MIT) - https://github.com/mpdavis/python-jose
+- passlib (BSD-2-Clause) - https://passlib.readthedocs.io
+- ARQ (MIT) - https://arq-docs.helpmanual.io
+- structlog (Apache-2.0 / MIT) - https://www.structlog.org
+- Vite (MIT) - https://vitejs.dev — https://github.com/vitejs/vite
+- Virtax (see upstream repository for applicable licences)
+  https://github.com/boxd-sh/virtax
+
+Users must review the licences of all third-party components before redistribution.
+Virtax in particular has multiple component licences. Do not assume any component
+is commercially unrestricted without verifying its specific licence.

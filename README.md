@@ -52,39 +52,45 @@
  04 ── System Architecture
  05 ── Module Reference
  06 ── Technology Stack
- 07 ── Prerequisites
- 08 ── Installation
- 09 ── Environment Configuration
- 10 ── Database Setup
- 11 ── Redis Setup
- 12 ── Backend Startup
- 13 ── Frontend Startup
- 14 ── Running Tests
- 15 ── Python SDK
- 16 ── API Documentation
- 17 ── Virtax Integration
- 18 ── Mock vs Real Infrastructure
- 19 ── Security Considerations
- 20 ── Current Limitations
- 21 ── Licence
- 22 ── Authorised Use
+ 07 ── Project Structure
+ 08 ── Prerequisites
+ 09 ── Installation
+ 10 ── Environment Configuration
+ 11 ── Database Setup
+ 12 ── Redis Setup
+ 13 ── Backend Startup
+ 14 ── Frontend Startup
+ 15 ── Running Tests
+ 16 ── Python SDK
+ 17 ── API Documentation
+ 18 ── nginx Gateway Integration
+ 19 ── Virtax Integration
+ 20 ── Mock vs Real Infrastructure
+ 21 ── Security Considerations
+ 22 ── Current Limitations
+ 23 ── Licence
+ 24 ── Authorised Use
 ```
 
 ---
 
 ## `◈ 01 — WHAT PHANTOM DOES`
 
-PHANTOM is an **API-first adaptive cyber deception and threat intelligence platform** built on Virtax microVM infrastructure. It helps developers and security teams detect suspicious activity, divert attackers into isolated decoy environments, observe adversarial behaviour, and generate actionable intelligence — without exposing the production environment.
+PHANTOM is an **API-first adaptive cyber deception and threat intelligence platform** built on
+Virtax microVM infrastructure. It helps developers and security teams detect suspicious
+activity, divert attackers into isolated decoy environments, observe adversarial behaviour,
+and generate actionable intelligence — without exposing the production environment.
 
 | `MODULE` | `CAPABILITY` |
 |---|---|
 | **◈ SENTINEL** | Real-time event ingestion, detection rule evaluation, risk scoring, incident creation |
 | **◎ GHOST** | Decoy environment provisioning, synthetic data generation, session collection, traffic routing |
-| **⬡ PARALLEL** | Static and sandboxed file analysis with forensic evidence preservation |
-| **◆ DETECTIVE** | Adversary investigation workspace, network correlation, callback infrastructure, attribution |
-| **◉ TRACE** | IP, domain, and ASN enrichment from external intelligence providers |
-| **⬛ VAULT** | Evidence preservation with SHA-256 integrity verification and chain of custody records |
-| **◇ INTELLIGENCE** | AI-orchestrated threat report generation with evidence grounding and attribution discipline |
+| **◇ GATEWAY** | Traffic routing decision engine — nginx `auth_request` and app-middleware patterns |
+| **⬡ PARALLEL** | Static and sandboxed file analysis with MITRE ATT&CK mapping and forensic evidence preservation |
+| **◆ DETECTIVE** | Adversary investigation workspace, callback infrastructure, beacon tracking, attribution |
+| **◉ TRACE** | IP, domain, and ASN enrichment from external threat intelligence providers |
+| **⬛ VAULT** | Evidence preservation with SHA-256 integrity verification and chain-of-custody records |
+| **◇ INTELLIGENCE** | AI-orchestrated threat report generation (OpenAI · Claude · OpenRouter · rule-based) |
 | **⬢ NERVE** | microVM infrastructure provider abstraction — Virtax and mock |
 | **◩ RESPONSE** | Defensive recommendation generation, human approval workflow, action execution tracking |
 
@@ -94,7 +100,9 @@ PHANTOM is an **API-first adaptive cyber deception and threat intelligence platf
 
 PHANTOM operates **before compromise, not after.**
 
-Suspicious traffic is routed to an isolated decoy *before* it reaches production. The decoy contains only synthetic data. The investigator observes the adversary without touching the real environment.
+Suspicious traffic is routed to an isolated decoy *before* it reaches production. The decoy
+contains only synthetic data. The investigator observes the adversary without touching the
+real environment.
 
 Attribution is treated with discipline:
 
@@ -105,7 +113,8 @@ Attribution is treated with discipline:
    grounded           reasoning      corroboration    explicitly
 ```
 
-Human identity is **never** asserted from a network observation alone. An IP address is not a person.
+Human identity is **never** asserted from a network observation alone. An IP address is
+not a person.
 
 ---
 
@@ -157,34 +166,47 @@ Human identity is **never** asserted from a network observation alone. An IP add
 
 ## `◈ 04 — SYSTEM ARCHITECTURE`
 
-PHANTOM is a **modular monolith**. All modules run in a single Python process with clean internal boundaries. Each module can be extracted into an independent service without a full rewrite.
+PHANTOM is a **modular monolith**. All modules run in a single Python process with clean
+internal boundaries. Each module owns its routes, models, schemas, and service layer, and
+can be extracted into an independent service without a full rewrite.
 
 ```
   phantom/
   ├── backend/
   │   └── app/
-  │       ├── main.py              ◂ FastAPI application entry point
-  │       ├── core/                ◂ Config, security, auth, audit, Redis
+  │       ├── main.py              ◂ FastAPI entry point, router registration
   │       ├── api/                 ◂ HTTP route definitions (one file per module)
-  │       ├── models/              ◂ SQLAlchemy ORM models
+  │       ├── core/                ◂ Config, security, auth, audit, Redis, WebSocket
+  │       ├── models/              ◂ SQLAlchemy ORM models (one file per module)
   │       ├── schemas/             ◂ Pydantic request/response schemas
-  │       ├── services/            ◂ Business logic per module
+  │       ├── services/            ◂ Business logic (one file per module)
   │       ├── modules/nerve/       ◂ Infrastructure provider abstraction
+  │       ├── decoys/              ◂ Fake web application served inside decoy environments
   │       └── workers/             ◂ ARQ background job definitions
   │
   ├── frontend/
   │   └── src/
-  │       ├── main.js              ◂ Client-side router (no framework)
-  │       ├── services/api.js      ◂ Backend API client
-  │       ├── pages/               ◂ One JS file per module page
-  │       ├── components/          ◂ Shared UI components
+  │       ├── main.js              ◂ Client-side router and auth guard
+  │       ├── pages/               ◂ One JS module per module page (13 pages)
+  │       ├── components/          ◂ Shared UI components (modal)
+  │       ├── services/            ◂ API client, auth helpers, WebSocket manager
+  │       ├── styles/              ◂ CSS modules (base, components, dashboard, layout)
   │       └── utils/               ◂ Formatters, validators, notifications
   │
   ├── phantom_sdk/                 ◂ Official Python SDK
-  └── docs/                        ◂ Architecture and integration documentation
+  │   └── phantom_sdk/
+  │       ├── client.py            ◂ PhantomClient entry point
+  │       ├── auth.py              ◂ Token management
+  │       └── resources/           ◂ One resource class per API surface (11 resources)
+  │
+  ├── gateway/                     ◂ nginx gateway integration
+  │   ├── default.conf.template    ◂ HTTP auth_request + decoy proxy
+  │   └── ssh.conf.stream-template ◂ TCP stream config for SSH decoy routing
+  │
+  └── docs/                        ◂ Architecture, API, security, deployment docs
 ```
 
-Full architecture decisions: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+Full directory reference with file-level descriptions: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 
 ---
 
@@ -192,16 +214,17 @@ Full architecture decisions: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 
 | `MODULE` | `PURPOSE` |
 |---|---|
-| `PHANTOM CORE` | Org management, users, apps, API keys, RBAC, audit logging |
-| `SENTINEL` | Event ingestion, detection rules, risk scoring, incidents |
-| `GHOST` | Decoy profiles, environment lifecycle, session collection, routing |
-| `PARALLEL` | File submission, hashing, static analysis, job lifecycle |
-| `CYBER DETECTIVE` | Investigations, callbacks, network correlation, attribution |
-| `TRACE` | IP / domain / ASN enrichment |
-| `VAULT` | Evidence preservation, SHA-256 integrity verification |
-| `INTELLIGENCE` | AI-orchestrated report generation (OpenAI / Claude / OpenRouter) |
-| `NERVE` | Virtax / mock infrastructure provider |
-| `RESPONSE` | Defensive recommendations, approval workflows, execution tracking |
+| `PHANTOM CORE` | Org management, users, apps, API keys, RBAC (owner/admin/member/viewer), audit logging |
+| `SENTINEL` | Event ingestion, detection rules (threshold/pattern/anomaly/composite), risk scoring 0–1, incidents |
+| `GHOST` | Decoy profiles, environment lifecycle, synthetic data, session and activity recording, routing policies |
+| `GATEWAY` | `/probe` (app-initiated), `/check` (nginx auth_request), `/decoy` (transparent proxy to decoy VM) |
+| `PARALLEL` | File submission, SHA-256/MD5 hashing, static analysis, entropy, PE info, MITRE technique mapping |
+| `CYBER DETECTIVE` | Investigations, findings, relationships, callbacks, pixel/JS/doc/custom beacons |
+| `TRACE` | IP / domain / ASN enrichment — geolocation, ASN, VPN/proxy/Tor detection, WHOIS, DNS |
+| `VAULT` | Evidence storage, SHA-256 integrity verification, tamper detection, chain-of-custody access log |
+| `INTELLIGENCE` | AI-orchestrated reports: incident summary, behaviour analysis, technique mapping, recommendations |
+| `NERVE` | Virtax microVM provisioning or mock provider; infrastructure resource and operation tracking |
+| `RESPONSE` | Defensive recommendations, human approval gate, action execution, rollback plans |
 
 ---
 
@@ -210,42 +233,203 @@ Full architecture decisions: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 | `LAYER` | `TECHNOLOGY` |
 |---|---|
 | Backend | Python 3.12 · FastAPI · Pydantic v2 |
-| ORM | SQLAlchemy 2 (async) |
-| Migrations | Alembic |
+| ORM / migrations | SQLAlchemy 2 (async) · Alembic |
 | Database | PostgreSQL 15+ |
-| Event processing | Redis 7+ · ARQ |
+| Cache / queues | Redis 7+ · ARQ |
 | HTTP client | HTTPX |
-| AI providers | OpenAI · Anthropic Claude · OpenRouter |
-| Infrastructure | Virtax (microVM) |
+| Auth | python-jose (JWT HS256) · passlib/bcrypt |
+| AI providers | OpenAI · Anthropic Claude · OpenRouter · rule-based fallback |
+| Infrastructure | Virtax (microVM / KVM) |
 | Testing | Pytest · pytest-asyncio |
-| Frontend | Vanilla JavaScript (ES modules) |
-| Frontend build | Vite 5 |
+| Frontend | Vanilla JavaScript (ES modules) · Vite 5 |
+
+---
+
+## `◈ 07 — PROJECT STRUCTURE`
 
 ```
-  Vite docs  ──▶  https://vite.dev/guide
-  Vite repo  ──▶  https://github.com/vitejs/vite
+phantom/
+├── backend/
+│   ├── app/
+│   │   ├── main.py                   Application entry point
+│   │   ├── api/                      Route handlers
+│   │   │   ├── beacon_routes.py
+│   │   │   ├── core_routes.py
+│   │   │   ├── detective_routes.py
+│   │   │   ├── gateway_routes.py
+│   │   │   ├── ghost_routes.py
+│   │   │   ├── intelligence_routes.py
+│   │   │   ├── nerve_routes.py
+│   │   │   ├── overview_routes.py
+│   │   │   ├── parallel_routes.py
+│   │   │   ├── sentinel_routes.py
+│   │   │   ├── trace_routes.py
+│   │   │   ├── vault_routes.py
+│   │   │   └── ws_routes.py
+│   │   ├── core/                     Cross-cutting infrastructure
+│   │   │   ├── audit.py
+│   │   │   ├── config.py
+│   │   │   ├── dependencies.py
+│   │   │   ├── events.py
+│   │   │   ├── exceptions.py
+│   │   │   ├── logging.py
+│   │   │   ├── redis.py
+│   │   │   ├── security.py
+│   │   │   └── websocket_manager.py
+│   │   ├── database/
+│   │   │   └── base.py
+│   │   ├── decoys/
+│   │   │   └── web.py                Fake web app for decoy environments
+│   │   ├── models/                   SQLAlchemy ORM models
+│   │   │   ├── core.py               Organisation, User, Application, APIKey, AuditLog
+│   │   │   ├── detective.py          Investigation, Finding, Callback, Beacon
+│   │   │   ├── ghost.py              DecoyProfile, DecoyEnvironment, DecoySession
+│   │   │   ├── intelligence.py       AIReport
+│   │   │   ├── mixins.py
+│   │   │   ├── nerve.py              InfrastructureResource, InfrastructureOperation
+│   │   │   ├── parallel.py           SubmittedFile, AnalysisJob, AnalysisReport
+│   │   │   ├── response.py           ResponseRecommendation, ResponseAction, ApprovalRecord
+│   │   │   ├── sentinel.py           SecurityEvent, DetectionRule, Incident
+│   │   │   ├── trace.py              ThreatIndicator, IndicatorEnrichment
+│   │   │   └── vault.py              Evidence, EvidenceAccessRecord
+│   │   ├── modules/
+│   │   │   └── nerve/
+│   │   │       ├── provider.py       BaseProvider + factory
+│   │   │       └── service.py
+│   │   ├── schemas/                  Pydantic schemas (mirrors models/)
+│   │   ├── services/                 Business logic
+│   │   │   ├── auth.py
+│   │   │   ├── beacon.py
+│   │   │   ├── detective.py
+│   │   │   ├── ghost.py
+│   │   │   ├── intelligence.py
+│   │   │   ├── organisations.py
+│   │   │   ├── parallel.py
+│   │   │   ├── response_module.py
+│   │   │   ├── sentinel.py
+│   │   │   ├── trace.py
+│   │   │   └── vault.py
+│   │   └── workers/
+│   │       └── ghost_worker.py       ARQ: decoy environment provisioning
+│   ├── alembic/
+│   │   └── versions/
+│   │       ├── 0001_initial.py
+│   │       ├── 0002_rename_metadata_columns.py
+│   │       └── 0003_add_beacon_tables.py
+│   ├── tests/
+│   │   ├── conftest.py
+│   │   ├── test_core.py
+│   │   ├── test_detective.py
+│   │   ├── test_gateway.py
+│   │   ├── test_ghost.py
+│   │   ├── test_integration.py
+│   │   ├── test_nerve.py
+│   │   ├── test_parallel.py
+│   │   ├── test_security.py
+│   │   ├── test_sentinel.py
+│   │   ├── test_vault.py
+│   │   └── test_virtax_live.py
+│   ├── requirements.txt
+│   └── start.py
+│
+├── frontend/
+│   ├── index.html
+│   ├── vite.config.js
+│   └── src/
+│       ├── main.js                   Client-side router
+│       ├── pages/
+│       │   ├── overview.js
+│       │   ├── sentinel.js
+│       │   ├── ghost.js
+│       │   ├── parallel.js
+│       │   ├── detective.js
+│       │   ├── trace.js
+│       │   ├── vault.js
+│       │   ├── intelligence.js
+│       │   ├── response_page.js
+│       │   ├── nerve.js
+│       │   ├── api_keys.js
+│       │   ├── applications.js
+│       │   └── settings.js
+│       ├── components/
+│       │   └── modal.js
+│       ├── services/
+│       │   ├── api.js                Full backend API client
+│       │   ├── auth.js               Token storage and session guard
+│       │   └── websocket.js          WebSocket connection and event dispatch
+│       ├── styles/
+│       │   ├── base.css
+│       │   ├── components.css
+│       │   ├── dashboard.css
+│       │   └── layout.css
+│       └── utils/
+│           ├── formatters.js
+│           ├── notifications.js
+│           └── validators.js
+│
+├── phantom_sdk/
+│   ├── phantom_sdk/
+│   │   ├── client.py
+│   │   ├── auth.py
+│   │   ├── exceptions.py
+│   │   └── resources/
+│   │       ├── base.py
+│   │       ├── events.py
+│   │       ├── incidents.py
+│   │       ├── ghost.py
+│   │       ├── parallel.py
+│   │       ├── detective.py
+│   │       ├── trace.py
+│   │       ├── vault.py
+│   │       ├── intelligence.py
+│   │       └── response.py
+│   └── tests/
+│       └── test_sdk.py
+│
+├── gateway/
+│   ├── default.conf.template         nginx HTTP gateway
+│   └── ssh.conf.stream-template      nginx TCP stream for SSH decoys
+│
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── API.md
+│   ├── CYBER_DETECTIVE.md
+│   ├── DATABASE.md
+│   ├── DEPLOYMENT.md
+│   ├── DEVELOPER_INTEGRATION_GUIDE.md
+│   ├── DEVELOPMENT.md
+│   ├── LIMITATIONS.md
+│   ├── SECURITY.md
+│   └── VIRTAX_INTEGRATION.md
+│
+├── scripts/
+│   └── seed.py
+│
+├── .env.example
+├── docker-compose.yml                Dev: PostgreSQL + Redis
+├── docker-compose.server.yml         Production: full stack with nginx gateway
+├── AUTHORIZED_USE.md
+├── LICENSE
+└── NOTICE
 ```
 
 ---
 
-## `◈ 07 — PREREQUISITES`
+## `◈ 08 — PREREQUISITES`
 
 ```
   ◉  Python  3.12+
   ◉  Node.js 18+
   ◉  PostgreSQL 15+
   ◉  Redis   7+
-  ◎  Docker  (optional — for running dependencies)
+  ◎  Docker  (optional — simplest way to run Postgres and Redis locally)
 ```
 
 ---
 
-## `◈ 08 — INSTALLATION`
+## `◈ 09 — INSTALLATION`
 
 ```bash
-# ── Clone or extract the project ──────────────────────────────
-cd phantom
-
 # ── Backend ───────────────────────────────────────────────────
 cd backend
 python -m venv .venv
@@ -257,14 +441,14 @@ pip install -r requirements.txt
 cd ../frontend
 npm install
 
-# ── SDK ───────────────────────────────────────────────────────
+# ── SDK (optional) ────────────────────────────────────────────
 cd ../phantom_sdk
 pip install -e .
 ```
 
 ---
 
-## `◈ 09 — ENVIRONMENT CONFIGURATION`
+## `◈ 10 — ENVIRONMENT CONFIGURATION`
 
 ```bash
 cp .env.example .env
@@ -304,7 +488,7 @@ See [`.env.example`](.env.example) for all variables.
 
 ---
 
-## `◈ 10 — DATABASE SETUP`
+## `◈ 11 — DATABASE SETUP`
 
 **Docker (recommended for local development):**
 
@@ -328,7 +512,7 @@ python ../scripts/seed.py
 
 ---
 
-## `◈ 11 — REDIS SETUP`
+## `◈ 12 — REDIS SETUP`
 
 ```bash
 docker-compose up -d redis
@@ -337,7 +521,7 @@ docker-compose up -d redis
 
 ---
 
-## `◈ 12 — BACKEND STARTUP`
+## `◈ 13 — BACKEND STARTUP`
 
 ```bash
 # ── Standard (from backend/ directory) ────────────────────────
@@ -356,7 +540,7 @@ API docs: `http://localhost:8000/docs`
 
 ---
 
-## `◈ 13 — FRONTEND STARTUP`
+## `◈ 14 — FRONTEND STARTUP`
 
 ```bash
 cd frontend
@@ -374,7 +558,7 @@ npm run build
 
 ---
 
-## `◈ 14 — RUNNING TESTS`
+## `◈ 15 — RUNNING TESTS`
 
 ```bash
 # ── Backend (SQLite in-memory — no Postgres required) ─────────
@@ -390,11 +574,15 @@ pytest tests/ -v
 # ── Integration (requires running Postgres) ───────────────────
 cd backend
 pytest tests/test_integration.py -v -s
+
+# ── Live Virtax (requires a configured Virtax cluster) ────────
+cd backend
+pytest tests/test_virtax_live.py -v -s
 ```
 
 ---
 
-## `◈ 15 — PYTHON SDK`
+## `◈ 16 — PYTHON SDK`
 
 ```python
 from phantom_sdk import PhantomClient
@@ -410,8 +598,19 @@ event = client.events.create({
     "event_type": "authentication_failure",
     "source_ip": "203.0.113.42",
     "severity": "high",
-    "request_metadata": {"endpoint": "/admin"},
+    "request_metadata": {"endpoint": "/admin", "attempts": 7},
 })
+print(event["risk_score"])
+
+# Routing probe
+probe = client.gateway.probe({
+    "application_id": "<app_id>",
+    "risk_score": event["risk_score"],
+    "source_ip": "203.0.113.42",
+    "path": "/admin",
+})
+if probe["decision"] == "routed_to_decoy":
+    redirect_to_decoy()
 
 # Generate a threat intelligence report
 report = client.intelligence.generate_report(
@@ -425,16 +624,53 @@ Full SDK documentation: [`phantom_sdk/README.md`](phantom_sdk/README.md)
 
 ---
 
-## `◈ 16 — API DOCUMENTATION`
+## `◈ 17 — API DOCUMENTATION`
 
 ```
   Interactive (Swagger UI) ──▶  http://localhost:8000/docs
   Alternative  (ReDoc)     ──▶  http://localhost:8000/redoc
+  Full reference           ──▶  docs/API.md
 ```
 
 ---
 
-## `◈ 17 — VIRTAX INTEGRATION`
+## `◈ 18 — NGINX GATEWAY INTEGRATION`
+
+`gateway/default.conf.template` puts nginx transparently in front of any application.
+No changes are required to the protected application.
+
+```
+nginx receives every request
+  │
+  ├─ auth_request → GET /api/v1/gateway/check
+  │    204  ──▶  proxy to PRODUCTION_URL
+  │    403  ──▶  proxy to PHANTOM /api/v1/gateway/decoy
+  │    401/500  ──▶  fail-open to PRODUCTION_URL
+  │
+  └─ /api/v1/gateway/decoy
+       Forwards the request to the live decoy VM
+       Returns the decoy's response verbatim
+       Strips passwords/secrets from activity logs
+```
+
+**Four environment variables to set:**
+
+```bash
+PRODUCTION_URL=http://10.0.0.5:8080
+PHANTOM_URL=http://backend:8000
+PHANTOM_API_KEY=phx_...
+PHANTOM_APPLICATION_ID=<application_id>
+```
+
+An SSH variant (`gateway/ssh.conf.stream-template`) uses nginx `stream {}` to route TCP
+connections to SSH decoy environments.
+
+For application-level routing without nginx, use `POST /api/v1/gateway/probe` directly.
+See [`docs/DEVELOPER_INTEGRATION_GUIDE.md`](docs/DEVELOPER_INTEGRATION_GUIDE.md).
+
+---
+
+## `◈ 19 — VIRTAX INTEGRATION`
 
 PHANTOM uses **Virtax** as its microVM infrastructure provider.
 
@@ -452,7 +688,7 @@ Full integration documentation: [`docs/VIRTAX_INTEGRATION.md`](docs/VIRTAX_INTEG
 
 ---
 
-## `◈ 18 — MOCK vs REAL INFRASTRUCTURE`
+## `◈ 20 — MOCK vs REAL INFRASTRUCTURE`
 
 | `BEHAVIOUR` | `MOCK PROVIDER` | `REAL VIRTAX PROVIDER` |
 |---|---|---|
@@ -460,12 +696,14 @@ Full integration documentation: [`docs/VIRTAX_INTEGRATION.md`](docs/VIRTAX_INTEG
 | Record labelling | `is_simulated: true` on all records | `is_simulated: false` |
 | Available on Windows | ✓ Yes | ✗ Requires Linux/KVM |
 | Configuration | `PHANTOM_INFRA_PROVIDER=mock` | `PHANTOM_INFRA_PROVIDER=virtax` |
+| Required env vars | None | `VIRTAX_API`, `VIRTAX_API_KEY` |
 
-The startup log and console UI always display which provider is active. A mock operation is never described as a real infrastructure event.
+The startup log and system-status endpoint always display which provider is active. A mock
+operation is never described as a real infrastructure event.
 
 ---
 
-## `◈ 19 — SECURITY CONSIDERATIONS`
+## `◈ 21 — SECURITY CONSIDERATIONS`
 
 ```
   ◉  API keys        → SHA-256 hashed. Plaintext returned only at creation.
@@ -474,6 +712,8 @@ The startup log and console UI always display which provider is active. A mock o
   ◉  File uploads    → Validated by extension and size. Never executed on host OS.
   ◉  AI agents       → Evidence-scoped only. Cannot execute commands or provision infra.
   ◉  Callbacks       → Require explicit consent. Filtered to allowed fields only.
+  ◉  Beacons         → Passive collection only. consent_confirmed required.
+  ◉  Gateway secrets → Passwords/tokens in proxied POST bodies are stripped before logging.
   ◉  Attribution     → IP address ≠ person identity. Corroboration required.
   ◉  Geolocation     → Approximate. Does not identify an individual.
 ```
@@ -482,7 +722,7 @@ Full security model: [`docs/SECURITY.md`](docs/SECURITY.md)
 
 ---
 
-## `◈ 20 — CURRENT LIMITATIONS`
+## `◈ 22 — CURRENT LIMITATIONS`
 
 ```
   01  Virtax real provider     — Requires Linux/KVM cluster. Windows uses mock.
@@ -494,13 +734,15 @@ Full security model: [`docs/SECURITY.md`](docs/SECURITY.md)
                                  API key required. Frontend subscribes on login.
   05  ARQ background worker    — Must be started separately for production.
                                  Jobs run inline in development.
+  06  SSH decoy routing        — Requires Virtax cluster to expose a public TCP
+                                 port for the Cowrie SSH environment.
 ```
 
 Full limitations record: [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md)
 
 ---
 
-## `◈ 21 — LICENCE`
+## `◈ 23 — LICENCE`
 
 MIT — see [`LICENSE`](LICENSE)
 
@@ -509,13 +751,16 @@ Virtax licence terms: [`docs/VIRTAX_INTEGRATION.md`](docs/VIRTAX_INTEGRATION.md)
 
 ---
 
-## `◈ 22 — AUTHORISED USE`
+## `◈ 24 — AUTHORISED USE`
 
 See [`AUTHORIZED_USE.md`](AUTHORIZED_USE.md).
 
-PHANTOM is designed for **legitimate defensive security work**, authorised assessments, and controlled research environments. The user is solely responsible for ensuring all activity is authorised before PHANTOM interacts with any system, network, or device.
+PHANTOM is designed for **legitimate defensive security work**, authorised assessments, and
+controlled research environments. The user is solely responsible for ensuring all activity is
+authorised before PHANTOM interacts with any system, network, or device.
 
-> Using PHANTOM against systems you do not own or have explicit written authorisation to assess is prohibited.
+> Using PHANTOM against systems you do not own or have explicit written authorisation to
+> assess is prohibited.
 
 ---
 

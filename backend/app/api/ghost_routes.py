@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import AuthContext, PaginationParams, get_auth_context
 from app.database.base import get_db
+from app.decoys import SERVICES
 from app.schemas.ghost import (
     DecoyEnvironmentCreate, DecoyEnvironmentResponse, DecoyProfileCreate,
     DecoyProfileResponse, DecoySessionResponse, RoutingPolicyCreate,
@@ -68,22 +69,24 @@ async def provision_environment(
     env = await ghost_service.provision_environment(
         db, ctx.organisation.id, data, ctx.actor_id, _ip(request)
     )
-    # Inline provisioning fallback for environments without a worker:
-    # perform the provider call now so the response reflects real provider state.
+    # Provisioned here and not in the worker, so the response reflects real provider state.
+    profile = await ghost_service.get_profile(db, ctx.organisation.id, data.profile_id)
     from app.modules.nerve.provider import get_provider
     from app.models.nerve import InfrastructureOperation, InfrastructureResource
     from datetime import datetime, timezone
     provider = get_provider()
     result = await provider.create_machine(
         name=f"decoy-{env.id[:8]}",
-        image="ubuntu-24.04",
-        resources={},
+        image=profile.os_image,
+        resources=profile.resource_limits,
         purpose="decoy",
+        service=SERVICES.get(profile.environment_type),
     )
     if result.status == "completed":
         env.provider_resource_id = result.resource_id
-        machine = await provider.get_machine(result.resource_id)
-        env.ip_address = machine.get("ip")
+        ghost_service.apply_machine(
+            env, profile, {**await provider.get_machine(result.resource_id), **result.metadata}
+        )
         env.status = "running"
     else:
         env.status = "failed"

@@ -73,7 +73,7 @@ async def test_list_analysis_jobs(client, org_and_headers):
     content = b"simple text file content for analysis"
     resp = await client.post(
         "/api/v1/parallel/files",
-        files={"file": ("note.txt", io.BytesIO(content), "text/plain")},
+        files={"file": ("note.py", io.BytesIO(content), "text/plain")},
         headers=org_headers,
     )
     file_id = resp.json()["id"]

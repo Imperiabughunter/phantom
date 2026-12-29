@@ -1,5 +1,5 @@
 import { ghost } from '../services/api.js'
-import { formatRelative, statusBadge } from '../utils/formatters.js'
+import { escapeHtml, formatDate, formatRelative, statusBadge } from '../utils/formatters.js'
 import { toast } from '../utils/notifications.js'
 import { showModal, closeModal } from '../components/modal.js'
 
@@ -67,7 +67,7 @@ async function loadEnvironments(c) {
           <td>${env.profile_id.slice(0,8)}…</td>
           <td>${env.provider} ${env.is_simulated ? '<span class="badge badge-simulated">MOCK</span>' : ''}</td>
           <td>${statusBadge(env.status)}</td>
-          <td class="text-mono">${env.ip_address || '—'}</td>
+          <td class="text-mono">${escapeHtml(env.exposed_ports.find(p => p.address)?.address || env.ip_address || '—')}</td>
           <td>${env.session_count}</td>
           <td style="display:flex;gap:4px">
             ${env.status === 'running' ? `
@@ -131,17 +131,45 @@ async function loadSessions(c) {
       return
     }
     c.innerHTML = `<div class="table-container"><table>
-      <thead><tr><th>Source IP</th><th>Protocol</th><th>Status</th><th>Activities</th><th>Duration</th><th>Started</th></tr></thead>
+      <thead><tr><th>Source IP</th><th>Protocol</th><th>Status</th><th>Activities</th><th>Duration</th><th>Started</th><th></th></tr></thead>
       <tbody>${sessions.map(s => `<tr>
-        <td class="text-mono">${s.source_ip}</td>
+        <td class="text-mono">${escapeHtml(s.source_ip)}</td>
         <td>${s.protocol}</td>
         <td>${statusBadge(s.status)}</td>
         <td>${s.activity_count}</td>
         <td>${s.duration_seconds ? s.duration_seconds + 's' : '—'}</td>
         <td>${formatRelative(s.created_at)}</td>
+        <td><button class="btn btn-secondary btn-sm" data-session="${s.id}">View</button></td>
       </tr>`).join('')}</tbody>
     </table></div>`
+    c.querySelectorAll('[data-session]').forEach(btn => btn.addEventListener('click', () =>
+      showSession(sessions.find(s => s.id === btn.dataset.session))))
   } catch (e) { toast.error(e.message) }
+}
+
+async function showSession(session) {
+  try {
+    const activity = await ghost.getSessionActivity(session.id)
+    showModal({
+      title: `Session from ${escapeHtml(session.source_ip)}`,
+      body: `${session.user_agent ? `<p class="text-mono">${escapeHtml(session.user_agent)}</p>` : ''}
+        <div class="table-container" style="max-height:55vh;overflow:auto"><table>
+        <thead><tr><th>Time</th><th>What</th><th>Details</th></tr></thead>
+        <tbody>${activity.map(a => `<tr>
+          <td>${formatDate(a.timestamp)}</td>
+          <td>${escapeHtml(a.activity_type)}</td>
+          <td class="text-mono" style="overflow-wrap:anywhere">${describe(a.details)}</td>
+        </tr>`).join('')}</tbody></table></div>
+        ${session.activity_count > activity.length ? `<p>Only the first ${activity.length} of ${session.activity_count} actions were kept.</p>` : ''}`,
+      confirmLabel: 'Close',
+      onConfirm: closeModal,
+    })
+  } catch (e) { toast.error(e.message) }
+}
+
+function describe({ user_agent, method, path, status, ...rest }) {
+  const request = path ? [method, path, status && `→ ${status}`].filter(Boolean).join(' ') : ''
+  return [request, ...Object.entries(rest).map(([k, v]) => `${k}: ${v}`)].filter(Boolean).map(escapeHtml).join('<br>')
 }
 
 function showCreateProfileModal(onDone) {

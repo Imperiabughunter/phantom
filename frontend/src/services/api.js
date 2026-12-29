@@ -204,6 +204,7 @@ export const intelligence = {
 export const response = {
   listRecommendations: (p = 1) => get(`/response/recommendations?page=${p}&page_size=25`),
   createRecsFromReport:(rId)   => post(`/response/reports/${rId}/recommendations`),
+  createActionFromRecommendation: (recId) => post(`/response/recommendations/${recId}/actions`),
   listActions:   (p = 1, status = '') => get(`/response/actions?page=${p}&page_size=25${status ? `&status=${status}` : ''}`),
   createAction:  (data)   => post('/response/actions', data),
   getAction:     (id)     => get(`/response/actions/${id}`),

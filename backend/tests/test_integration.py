@@ -37,14 +37,14 @@ async def test_full_phantom_workflow(client):
 
     # ── 1. Register user and create organisation ───────────────────────────────
     r = await client.post("/api/v1/auth/register", json={
-        "email": "e2e@phantom.test",
+        "email": "e2e@example.com",
         "password": "E2ETestPass1!",
         "full_name": "E2E Tester",
     })
     assert r.status_code == 201
 
     r = await client.post("/api/v1/auth/login", json={
-        "email": "e2e@phantom.test",
+        "email": "e2e@example.com",
         "password": "E2ETestPass1!",
     })
     assert r.status_code == 200

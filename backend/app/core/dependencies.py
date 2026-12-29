@@ -87,9 +87,10 @@ async def get_api_key_principal(
 async def get_current_organisation(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    org_id: Optional[str] = Header(default=None, alias="X-Organisation-Id"),
+    x_organisation_id: Optional[str] = Header(default=None, alias="X-Organisation-Id"),
 ) -> Organisation:
     """Resolve the organisation from the X-Organisation-Id header for JWT-authenticated requests."""
+    org_id = x_organisation_id
     if not org_id:
         # Fall back to first membership
         result = await db.execute(
@@ -179,29 +180,7 @@ async def get_auth_context(
     """Accept either Bearer JWT or X-API-Key."""
     if authorization and authorization.startswith("Bearer "):
         user = await get_current_user(request, db, authorization)
-        # Resolve org
-        if x_organisation_id:
-            result = await db.execute(
-                select(Organisation).where(
-                    Organisation.id == x_organisation_id, Organisation.is_active == True
-                )
-            )
-            org = result.scalar_one_or_none()
-        else:
-            result = await db.execute(
-                select(OrganisationMembership)
-                .where(OrganisationMembership.user_id == user.id)
-                .limit(1)
-            )
-            m = result.scalar_one_or_none()
-            if not m:
-                raise AuthorisationError("User has no organisation.")
-            result = await db.execute(
-                select(Organisation).where(Organisation.id == m.organisation_id)
-            )
-            org = result.scalar_one_or_none()
-        if not org:
-            raise AuthorisationError("Organisation not found.")
+        org = await get_current_organisation(db, user, x_organisation_id)
         return AuthContext(organisation=org, user=user)
 
     elif x_api_key:

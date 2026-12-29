@@ -3,16 +3,38 @@
 Only NERVE talks to Virtax. Two providers exist:
 - MockProvider: in-process mock for local development. All results are labelled
   is_simulated=True. Used when PHANTOM_INFRA_PROVIDER=mock (the default).
-- VirtaxProvider: connects to a real Virtax cluster via its HTTP REST bridge.
+- VirtaxProvider: real microVMs on a Virtax cluster, through the official SDK.
   Used when PHANTOM_INFRA_PROVIDER=virtax and VIRTAX_API is set.
-  Requires a Linux/KVM host running the Virtax daemon. See docs/VIRTAX_INTEGRATION.md.
 """
 from __future__ import annotations
 
+import asyncio
+import logging
 import uuid
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
+
+import virtax
+
+from app.core.exceptions import InfrastructureError
+
+logger = logging.getLogger("phantom.nerve")
+
+
+MAX_ANSWER = 1024 * 1024  # a decoy may have been taken over: never read more from one at a time
+
+
+@dataclass(frozen=True)
+class Service:
+    """What a decoy runs, and the port it answers on."""
+    image: str
+    port: int
+    protocol: str
+    command: tuple[str, ...] | None = None  # the image's own, when None
+    env: dict[str, str] = field(default_factory=dict)
+    public: bool = False  # reached straight from the outside, not through PHANTOM's gateway
 
 
 class OperationResult:
@@ -53,9 +75,18 @@ class BaseProvider(ABC):
     # Machine lifecycle
     @abstractmethod
     async def create_machine(
-        self, name: str, image: str, resources: dict[str, Any], purpose: str = "decoy"
+        self, name: str, image: str, resources: dict[str, Any], purpose: str = "decoy",
+        service: Service | None = None,
     ) -> OperationResult:
         ...
+
+    @abstractmethod
+    async def exchange(self, machine_id: str, port: int, data: bytes) -> bytes:
+        """Sends data to a port of the machine and answers all it says until it hangs up."""
+
+    @abstractmethod
+    async def read_file(self, machine_id: str, path: str, offset: int) -> bytes:
+        """At most MAX_ANSWER bytes of a file in the machine, from offset on."""
 
     @abstractmethod
     async def get_machine(self, machine_id: str) -> dict[str, Any]:
@@ -77,7 +108,7 @@ class BaseProvider(ABC):
     async def terminate_machine(self, machine_id: str) -> OperationResult:
         ...
 
-    async def reset_machine(self, machine_id: str) -> OperationResult:
+    async def reset_machine(self, machine_id: str, service: Service | None = None) -> OperationResult:
         return await self.terminate_machine(machine_id)
 
     # Storage
@@ -124,7 +155,33 @@ class MockProvider(BaseProvider):
         result.simulated = True
         return result
 
-    async def create_machine(self, name, image, resources, purpose="decoy"):
+    async def exchange(self, machine_id, port, data):
+        """Talks to the decoy service that docker-compose.server.yml runs in a container."""
+        try:
+            async with asyncio.timeout(10):
+                reader, writer = await asyncio.open_connection(f"decoy-{port}", port)
+                try:
+                    writer.write(data)
+                    await writer.drain()
+                    answer = b""
+                    while len(answer) < MAX_ANSWER and (part := await reader.read(65536)):
+                        answer += part
+                    return answer
+                finally:
+                    writer.close()
+        except (OSError, TimeoutError) as exc:
+            raise InfrastructureError(f"The local decoy did not answer: {exc}") from exc
+
+    async def read_file(self, machine_id, path, offset):
+        """The file at the same path here: docker-compose.server.yml shares the decoy's log directory."""
+        try:
+            with open(path, "rb") as file:
+                file.seek(offset)
+                return file.read(MAX_ANSWER)
+        except OSError as exc:
+            raise InfrastructureError(f"The local decoy's file could not be read: {exc}") from exc
+
+    async def create_machine(self, name, image, resources, purpose="decoy", service=None):
         machine_id = f"mock-m-{uuid.uuid4().hex[:12]}"
         self._machines[machine_id] = {
             "id": machine_id,
@@ -162,7 +219,7 @@ class MockProvider(BaseProvider):
             self._machines[machine_id]["status"] = "terminated"
         return self._result("terminate_machine", machine_id)
 
-    async def reset_machine(self, machine_id):
+    async def reset_machine(self, machine_id, service=None):
         if machine_id in self._machines:
             self._machines[machine_id]["status"] = "running"
             self._machines[machine_id]["reset_count"] = \
@@ -201,228 +258,292 @@ class MockProvider(BaseProvider):
 
 # ── Virtax provider ─────────────────────────────────────────────────────────────
 
+LABELS = {"managed-by": "phantom"}
+UBUNTU = "docker.io/library/ubuntu:24.04"
+IMAGES = {"ubuntu-24.04": UBUNTU}  # PHANTOM's own names; anything else is an OCI image reference
+
+
 class VirtaxProvider(BaseProvider):
-    """Real Virtax microVM provider.
+    """Real microVMs through Virtax's control API (gRPC, port 7400) and its official SDK.
 
-    Connects to a Virtax cluster via its HTTP REST bridge at VIRTAX_API.
-    The Virtax daemon exposes a REST API in addition to its native gRPC interface.
-    This provider targets that REST bridge directly using HTTPX.
+    VIRTAX_API is a control node's address without a scheme or port, or https:// and the API's
+    public name. VIRTAX_API_KEY is the operator key virtax-install saves in .virtax-state/api-key.
 
-    Requirements:
-    - A Linux/KVM host running the Virtax daemon.
-    - VIRTAX_API set to the base URL of the HTTP bridge (e.g. http://host:8080).
-    - VIRTAX_API_KEY set to a valid authentication token.
-
-    See docs/VIRTAX_INTEGRATION.md for the full capability map.
+    Every machine gets a network of its own and may send nothing to the outside.
     """
     name = "virtax"
     is_simulated = False
 
     def __init__(self, api_url: str, api_key: str):
-        self.api_url = api_url.rstrip("/")
+        self.api_url = api_url
         self.api_key = api_key
+        self._client: virtax.AsyncClient | None = None
+        self._connecting = asyncio.Lock()
 
-    def _headers(self) -> dict[str, str]:
+    async def _connected(self) -> virtax.AsyncClient:
+        """One client for all calls: connecting takes a second, which a visitor of a decoy would notice."""
+        async with self._connecting:
+            if self._client is None:
+                client = virtax.AsyncClient(self.api_url, proof=self.api_key or None)
+                await client.__aenter__()
+                self._client = client
+        return self._client
+
+    async def _run(self, operation: str, work, resource_id: Optional[str] = None,
+                   timeout: float = 60) -> OperationResult:
+        """Runs work(client), which answers (resource id, metadata). Any failure is a failed result."""
+        try:
+            async with asyncio.timeout(timeout):
+                resource_id, metadata = await work(await self._connected())
+            result = OperationResult(operation, resource_id, "completed", metadata=metadata)
+        except Exception as exc:
+            result = OperationResult(operation, resource_id, "failed",
+                                     error=f"{type(exc).__name__}: {exc}")
+        result.provider = self.name
+        result.simulated = False
+        return result
+
+    @staticmethod
+    def _describe(machine: virtax.Placed) -> dict[str, Any]:
+        nets = [d for d in machine.shape.devices if isinstance(d, virtax.NetDevice)]
         return {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
+            "id": str(machine.id),
+            "name": machine.name,
+            "status": str(machine.phase),
+            "ip": str(nets[0].address) if nets and nets[0].address else None,
+            "worker": machine.on,
+            "waiting": machine.waiting,
         }
-
-    def _result(
-        self,
-        operation: str,
-        resource_id: Optional[str],
-        status: str,
-        error: Optional[str] = None,
-        metadata: Optional[dict] = None,
-    ) -> OperationResult:
-        r = OperationResult(operation, resource_id, status, error=error, metadata=metadata or {})
-        r.provider = self.name
-        r.simulated = False
-        return r
-
-    async def _get(self, path: str) -> dict[str, Any]:
-        import httpx
-        async with httpx.AsyncClient(
-            base_url=self.api_url, headers=self._headers(), timeout=15.0
-        ) as client:
-            resp = await client.get(path)
-            resp.raise_for_status()
-            return resp.json()
-
-    async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        import httpx
-        async with httpx.AsyncClient(
-            base_url=self.api_url, headers=self._headers(), timeout=30.0
-        ) as client:
-            resp = await client.post(path, json=body)
-            resp.raise_for_status()
-            return resp.json()
-
-    async def _delete(self, path: str) -> dict[str, Any]:
-        import httpx
-        async with httpx.AsyncClient(
-            base_url=self.api_url, headers=self._headers(), timeout=15.0
-        ) as client:
-            resp = await client.delete(path)
-            resp.raise_for_status()
-            return resp.json() if resp.content else {}
 
     # ── Machine lifecycle ──────────────────────────────────────────────────────
 
-    async def create_machine(self, name, image, resources, purpose="decoy"):
-        """Create and start a Virtax microVM.
+    @staticmethod
+    async def _exchange(client, machine_id: str, port: int, data: bytes) -> bytes:
+        async with await client.inside.tunnel(machine_id, port=port) as tunnel:
+            await tunnel.send(virtax.Chunk(bytes=data))
+            await tunnel.end()
+            answer = b""
+            async for chunk in tunnel:
+                answer += chunk.bytes
+                if len(answer) >= MAX_ANSWER:
+                    break
+            return answer
 
-        Maps to: POST /api/v1/machines
-        Virtax control-API modules: machine + disk + network
-        """
+    async def _answers(self, client, machine_id: str, port: int) -> None:
+        """Waits until the service in the machine says something."""
+        while True:
+            try:
+                async with asyncio.timeout(5):
+                    async with await client.inside.tunnel(machine_id, port=port) as tunnel:
+                        await tunnel.send(virtax.Chunk(bytes=b"HEAD / HTTP/1.0\r\n\r\n"))
+                        async for _ in tunnel:
+                            return
+            except (virtax.VirtaxError, TimeoutError):
+                pass
+            await asyncio.sleep(1)
+
+    async def _create(self, client, name: str, image: str, cpus: int, memory: int,
+                      service: Service | None = None):
+        # A bare Ubuntu image runs a shell that ends at once, and the machine with it.
+        command = list(service.command or ()) if service else ["sleep", "infinity"] if image == UBUNTU else []
+        network = await client.network.create(name=name, labels=LABELS)
+        disk = machine = None
         try:
-            body: dict[str, Any] = {
-                "name": name,
-                "image": image,
-                "purpose": purpose,
-            }
-            if resources:
-                body["resources"] = resources
-            data = await self._post("/api/v1/machines", body)
-            machine_id = data.get("id") or data.get("machine_id")
-            if not machine_id:
-                return self._result("create_machine", None, "failed",
-                                    error="Virtax response did not include a machine ID.",
-                                    metadata=data)
-            return self._result("create_machine", machine_id, "completed", metadata=data)
-        except Exception as exc:
-            return self._result("create_machine", None, "failed", error=str(exc))
-
-    async def get_machine(self, machine_id: str) -> dict[str, Any]:
-        """Fetch machine state. Maps to: GET /api/v1/machines/{machine_id}"""
-        try:
-            return await self._get(f"/api/v1/machines/{machine_id}")
-        except Exception as exc:
-            return {"id": machine_id, "status": "error", "error": str(exc)}
-
-    async def list_machines(self) -> list[dict[str, Any]]:
-        """List all machines. Maps to: GET /api/v1/machines"""
-        try:
-            data = await self._get("/api/v1/machines")
-            if isinstance(data, list):
-                return data
-            return data.get("items", data.get("machines", []))
-        except Exception:
-            return []
-
-    async def stop_machine(self, machine_id: str) -> OperationResult:
-        """Stop a running machine. Maps to: POST /api/v1/machines/{machine_id}/stop"""
-        try:
-            data = await self._post(f"/api/v1/machines/{machine_id}/stop", {})
-            return self._result("stop_machine", machine_id, "completed", metadata=data)
-        except Exception as exc:
-            return self._result("stop_machine", machine_id, "failed", error=str(exc))
-
-    async def start_machine(self, machine_id: str) -> OperationResult:
-        """Start a stopped machine. Maps to: POST /api/v1/machines/{machine_id}/start"""
-        try:
-            data = await self._post(f"/api/v1/machines/{machine_id}/start", {})
-            return self._result("start_machine", machine_id, "completed", metadata=data)
-        except Exception as exc:
-            return self._result("start_machine", machine_id, "failed", error=str(exc))
-
-    async def terminate_machine(self, machine_id: str) -> OperationResult:
-        """Terminate and clean up a machine. Maps to: DELETE /api/v1/machines/{machine_id}"""
-        try:
-            data = await self._delete(f"/api/v1/machines/{machine_id}")
-            return self._result("terminate_machine", machine_id, "completed", metadata=data)
-        except Exception as exc:
-            return self._result("terminate_machine", machine_id, "failed", error=str(exc))
-
-    async def reset_machine(self, machine_id: str) -> OperationResult:
-        """Restore machine to clean state. Maps to: POST /api/v1/machines/{machine_id}/reset"""
-        try:
-            data = await self._post(f"/api/v1/machines/{machine_id}/reset", {})
-            return self._result("reset_machine", machine_id, "completed", metadata=data)
-        except Exception as exc:
-            # Fallback: terminate + recreate is not safe here — report failure
-            return self._result("reset_machine", machine_id, "failed", error=str(exc))
-
-    # ── Storage ────────────────────────────────────────────────────────────────
-
-    async def create_disk(self, name: str, size_gb: int) -> OperationResult:
-        """Create a disk. Maps to: POST /api/v1/disks (Virtax disk module)"""
-        try:
-            data = await self._post("/api/v1/disks", {"name": name, "size_gb": size_gb})
-            disk_id = data.get("id") or data.get("disk_id")
-            return self._result("create_disk", disk_id, "completed", metadata=data)
-        except Exception as exc:
-            return self._result("create_disk", None, "failed", error=str(exc))
-
-    async def create_snapshot(self, machine_id: str, name: str) -> OperationResult:
-        """Create a snapshot point. Maps to: POST /api/v1/machines/{machine_id}/snapshots"""
-        try:
-            data = await self._post(
-                f"/api/v1/machines/{machine_id}/snapshots", {"name": name}
+            disk = await client.disk.from_image(image, name=name, labels=LABELS)
+            disk = await client.disk.ready(disk)
+            if disk.failed:
+                raise RuntimeError(f"image {image} could not be made into a disk: {disk.failed}")
+            machine = await client.machine.create(
+                virtax.FromOci(disk=disk.id, says=disk.says),
+                cpus=cpus,
+                memory=memory,
+                # Said in two parts: left out, the image's own arguments would come after the command.
+                command=command[:1] or None,
+                args=command[1:] or None,
+                env=service.env if service else None,
+                devices=[virtax.NetDevice(network=network.id, name="eth0", egress=False)],
+                name=name,
+                labels=LABELS,
             )
-            snap_id = data.get("id") or data.get("snapshot_id") or data.get("point_id")
-            return self._result("create_snapshot", snap_id, "completed", metadata=data)
-        except Exception as exc:
-            return self._result("create_snapshot", None, "failed", error=str(exc))
+            machine = await client.machine.until(machine, "running")
+            described = self._describe(machine)
+            if service:
+                await self._answers(client, machine.id, service.port)
+                if service.public:
+                    pool = next((r.name for r in await client.range.list() if str(r.use) == "ports"), None)
+                    if not pool:
+                        raise RuntimeError("the cluster has no range of public ports for this decoy")
+                    port = await client.port.allocate(
+                        pool, "tcp", to=virtax.Target(machine=machine.id, net="eth0", port=service.port),
+                        name=name, labels=LABELS,
+                    )
+                    described["address"] = f"{port.address}:{port.port}"
+            return str(machine.id), described
+        except BaseException:
+            # Also on a timeout: leave nothing behind that nobody knows of.
+            try:
+                async with asyncio.timeout(30):
+                    if machine:
+                        await self._remove(client, machine.id)
+                    else:
+                        if disk:
+                            await client.disk.remove(disk)
+                        await client.network.remove(network)
+            except Exception:
+                logger.exception("Virtax cleanup failed; remove what is named %s by hand", name)
+            raise
 
-    # ── Network ────────────────────────────────────────────────────────────────
+    async def _remove(self, client, machine_id: str) -> None:
+        machine = await client.machine.get(machine_id)
+        for port in await client.port.list(machine=machine_id, labels=LABELS):
+            await client.port.release(port)
+        # A machine that is still starting has the phase "stopped" too: what is wanted of it tells them apart.
+        if not {machine.phase, machine.wanted} <= {"stopped", "hibernated"}:
+            await client.machine.stop(machine_id, force=True, wait=True)
+        for attempt in range(20):
+            try:
+                await client.machine.remove(machine_id, disks="boot")
+                break
+            except virtax.Conflict:  # its worker is not done with it yet
+                if attempt == 19:
+                    raise
+                await asyncio.sleep(1)
+        for device in machine.shape.devices:
+            if isinstance(device, virtax.NetDevice):
+                network = await client.network.get(device.network)
+                if network.labels.get("managed-by") == "phantom":
+                    await client.network.remove(network)
 
-    async def create_network(self, name: str, isolated: bool = True) -> OperationResult:
-        """Create an isolated network. Maps to: POST /api/v1/networks (Virtax network module)"""
-        try:
-            data = await self._post("/api/v1/networks", {"name": name, "isolated": isolated})
-            net_id = data.get("id") or data.get("network_id")
-            return self._result("create_network", net_id, "completed", metadata=data)
-        except Exception as exc:
-            return self._result("create_network", None, "failed", error=str(exc))
+    async def exchange(self, machine_id, port, data):
+        async def work(client):
+            return machine_id, {"answer": await self._exchange(client, machine_id, port, data)}
+        result = await self._run("exchange", work, machine_id, timeout=10)
+        if result.error:
+            raise InfrastructureError(result.error)
+        return result.metadata["answer"]
+
+    async def read_file(self, machine_id, path, offset):
+        async def work(client):
+            parts = await client.fs.read(machine_id, path, offset=offset, length=MAX_ANSWER)
+            return machine_id, {"bytes": b"".join([p.bytes async for p in parts if isinstance(p, virtax.Chunk)])}
+        result = await self._run("read_file", work, machine_id, timeout=20)
+        if result.error:
+            raise InfrastructureError(result.error)
+        return result.metadata["bytes"]
+
+    async def create_machine(self, name, image, resources, purpose="decoy", service=None):
+        async def work(client):
+            return await self._create(
+                client, name, service.image if service else IMAGES.get(image, image),
+                cpus=int(resources.get("cpu", 1)),
+                memory=int(resources.get("mem_mb", 1024)) * virtax.MiB,
+                service=service,
+            )
+        # The first machine of an image waits until the cluster has fetched it.
+        return await self._run("create_machine", work, timeout=170)
+
+    async def get_machine(self, machine_id):
+        async def work(client):
+            return machine_id, self._describe(await client.machine.get(machine_id))
+        result = await self._run("get_machine", work, machine_id)
+        if result.error:
+            return {"id": machine_id, "status": "error", "error": result.error}
+        return result.metadata
+
+    async def list_machines(self):
+        async def work(client):
+            return None, {"machines": [self._describe(m) for m in await client.machine.list(labels=LABELS)]}
+        result = await self._run("list_machines", work)
+        if result.error:
+            raise InfrastructureError(result.error)
+        return result.metadata["machines"]
+
+    async def stop_machine(self, machine_id):
+        async def work(client):
+            await client.machine.stop(machine_id)
+            return machine_id, self._describe(await client.machine.until(machine_id, "stopped"))
+        return await self._run("stop_machine", work, machine_id)
+
+    async def start_machine(self, machine_id):
+        async def work(client):
+            await client.machine.start(machine_id)
+            return machine_id, self._describe(await client.machine.until(machine_id, "running"))
+        return await self._run("start_machine", work, machine_id)
+
+    async def terminate_machine(self, machine_id):
+        async def work(client):
+            try:
+                await self._remove(client, machine_id)
+            except virtax.Missing as exc:
+                if not isinstance(exc.failure, virtax.NoSuchMachine):
+                    raise
+            return machine_id, {}
+        return await self._run("terminate_machine", work, machine_id)
+
+    async def reset_machine(self, machine_id, service=None):
+        """A new machine from the same image in place of this one: the result has the new id."""
+        async def work(client):
+            old = await client.machine.get(machine_id)
+            boot = next(d.disk for d in old.shape.devices if isinstance(d, virtax.BlockDevice))
+            says = (await client.disk.get(boot)).says
+            if not says:
+                raise RuntimeError("the machine's disk was not made from an image")
+            await self._remove(client, machine_id)
+            return await self._create(client, old.name or machine_id,
+                                      service.image if service else str(says.image),
+                                      old.shape.cpus, old.shape.memory, service)
+        return await self._run("reset_machine", work, machine_id, timeout=170)
+
+    # ── Storage and network ────────────────────────────────────────────────────
+
+    async def create_disk(self, name, size_gb):
+        async def work(client):
+            disk = await client.disk.create(size_gb * virtax.GiB, name=name, labels=LABELS, wait=True)
+            if disk.failed:
+                raise RuntimeError(disk.failed)
+            return str(disk.id), {}
+        return await self._run("create_disk", work)
+
+    async def create_snapshot(self, machine_id, name):
+        async def work(client):
+            point = await client.machine.capture(machine_id, name=name, labels=LABELS, wait=True)
+            if point.failed:
+                raise RuntimeError(point.failed)
+            return str(point.id), {}
+        return await self._run("create_snapshot", work)
+
+    async def create_network(self, name, isolated=True):
+        """Virtax networks never reach each other; what leaves the cluster is set per machine."""
+        async def work(client):
+            return str((await client.network.create(name=name, labels=LABELS)).id), {}
+        return await self._run("create_network", work)
 
     # ── Health ─────────────────────────────────────────────────────────────────
 
     async def health_check(self) -> dict[str, Any]:
-        """Check Virtax cluster reachability and return status."""
-        import httpx
-        reachable = False
-        endpoint_status: dict[str, Any] = {}
-        error_detail: str | None = None
-
-        try:
-            async with httpx.AsyncClient(
-                base_url=self.api_url, headers=self._headers(), timeout=10.0
-            ) as client:
-                for path in ("/api/v1/health", "/health", "/api/v1/status", "/"):
-                    try:
-                        resp = await client.get(path)
-                        endpoint_status[path] = resp.status_code
-                        if resp.status_code < 500:
-                            reachable = True
-                            break
-                    except Exception as exc:
-                        endpoint_status[path] = str(exc)
-        except Exception as exc:
-            error_detail = str(exc)
-
+        """Healthy only when an authenticated call succeeds and a worker is alive to run machines."""
+        async def work(client):
+            members = (await client.cluster.nodes()).members
+            return None, {"workers": {
+                str(m.name): str(m.health) for m in members if isinstance(m, virtax.Worker)
+            }}
+        result = await self._run("health_check", work, timeout=15)
+        workers = result.metadata.get("workers", {})
+        healthy = "alive" in workers.values()
+        if healthy:
+            message = "Virtax cluster is reachable. Machine operations run on real infrastructure."
+        elif result.error:
+            message = f"Virtax at {self.api_url} did not answer. {result.error}"
+        else:
+            message = f"Virtax at {self.api_url} answers, but has no live worker to run machines on."
         return {
             "provider": self.name,
             "is_simulated": False,
-            "status": "healthy" if reachable else "unavailable",
-            "message": (
-                "Virtax cluster is reachable. Machine operations will be executed against "
-                "real infrastructure."
-                if reachable else
-                f"Virtax endpoint at {self.api_url} is unreachable. "
-                "Check VIRTAX_API and VIRTAX_API_KEY. "
-                "The Virtax daemon must be running on a Linux/KVM host."
-                + (f" Error: {error_detail}" if error_detail else "")
-            ),
+            "status": "healthy" if healthy else "unavailable",
+            "message": message,
             "checked_at": datetime.now(timezone.utc).isoformat(),
-            "details": {"endpoint": self.api_url, "probes": endpoint_status},
+            "details": {"endpoint": self.api_url, "workers": workers},
         }
-
-    async def discover_capabilities(self) -> dict[str, Any]:
-        """Probe the Virtax endpoint to discover available API paths."""
-        return await self.health_check()
 
 
 # ── Selection ─────────────────────────────────────────────────────────────────

@@ -41,11 +41,11 @@ async def test_update_investigation(client, org_and_headers):
     inv_id = resp.json()["id"]
 
     resp = await client.patch(f"/api/v1/detective/investigations/{inv_id}", json={
-        "status": "active",
+        "status": "investigating",
         "investigator_notes": "Active investigation underway.",
     }, headers=org_headers)
     assert resp.status_code == 200
-    assert resp.json()["status"] == "active"
+    assert resp.json()["status"] == "investigating"
 
 
 @pytest.mark.asyncio

@@ -22,6 +22,11 @@
 
 ---
 
+> **Outdated.** The REST bridge, port 8080, `config.yml` and `docker compose` install below do not exist in
+> Virtax. PHANTOM now uses the official SDK over gRPC (port 7400). Install Virtax with
+> [Try Virtax on one server](https://docs.virtax.dev/setup/install/one-server) and set `VIRTAX_API` and
+> `VIRTAX_API_KEY` as `.env.example` says.
+
 ## `◉ TABLE OF CONTENTS`
 
 ```

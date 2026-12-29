@@ -16,6 +16,7 @@ the name conflicted with SQLAlchemy's reserved DeclarativeBase.metadata attribut
 """
 from typing import Sequence, Union
 from alembic import op
+import sqlalchemy as sa
 
 revision: str = "0002"
 down_revision: Union[str, None] = "0001"
@@ -33,8 +34,11 @@ RENAMES = [
 
 
 def upgrade() -> None:
+    # 0001 now creates extra_metadata directly, so only databases from before that need the rename.
+    inspector = sa.inspect(op.get_bind())
     for table, old_col, new_col in RENAMES:
-        op.alter_column(table, old_col, new_column_name=new_col)
+        if old_col in {c["name"] for c in inspector.get_columns(table)}:
+            op.alter_column(table, old_col, new_column_name=new_col)
 
 
 def downgrade() -> None:

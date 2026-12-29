@@ -1,5 +1,11 @@
 /** Shared formatting utilities. */
 
+/** For text from outside, such as what an attacker sent, before it goes into HTML. */
+export function escapeHtml(value) {
+  const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
+  return String(value ?? '').replace(/[&<>"']/g, c => map[c])
+}
+
 export function formatDate(iso) {
   if (!iso) return '—'
   return new Date(iso).toLocaleString()

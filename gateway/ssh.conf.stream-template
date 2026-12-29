@@ -1,0 +1,5 @@
+# Only for trying the local SSH decoy; on Virtax an SSH decoy has a public port of its own.
+server {
+    listen 2222;
+    proxy_pass decoy-2222:2222;
+}

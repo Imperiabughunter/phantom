@@ -7,11 +7,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import AuthContext, get_auth_context
 from app.database.base import get_db
-from app.models.core import APIKey, Application, AuditLog, SecurityEvent
+from app.models.core import APIKey, Application, AuditLog
 from app.models.detective import Investigation
 from app.models.ghost import DecoyEnvironment
 from app.models.parallel import AnalysisJob
-from app.models.sentinel import Incident
+from app.models.sentinel import Incident, SecurityEvent
 
 router = APIRouter(prefix="/api/v1/overview", tags=["overview"])
 

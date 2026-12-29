@@ -159,10 +159,11 @@ async def attach_custom_payload(
             "Change the beacon type to 'custom' before uploading a payload."
         )
 
-    # Store under uploads/beacons/{org_id}/{client_id}/{filename}
+    # The uploaded name is only for display and download; on disk the name is fixed.
+    filename = Path(filename.replace("\\", "/")).name or "payload"
     store_dir = Path(settings.UPLOAD_DIR) / "beacons" / org_id / client_id
     store_dir.mkdir(parents=True, exist_ok=True)
-    store_path = store_dir / filename
+    store_path = store_dir / "payload"
     store_path.write_bytes(content)
 
     client.custom_payload_path = str(store_path)

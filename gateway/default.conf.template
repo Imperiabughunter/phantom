@@ -1,0 +1,76 @@
+# PHANTOM's gateway: put this nginx in front of the application you protect.
+#
+#   PRODUCTION_URL          the application, e.g. http://10.0.0.5:8080
+#   PHANTOM_URL             PHANTOM's backend, e.g. http://backend:8000
+#   PHANTOM_API_KEY         an API key of the organisation
+#   PHANTOM_APPLICATION_ID  the application's id in PHANTOM
+#
+# PHANTOM is asked about every request. When it does not answer, or refuses the key, everything goes to production.
+# Behind another proxy, set real_ip_header and set_real_ip_from here: PHANTOM decides by $remote_addr.
+
+server {
+    listen 80;
+    server_tokens off;
+    client_max_body_size 50m;
+
+    location / {
+        auth_request /_phantom_check;
+        error_page 403 = @decoy;
+        error_page 401 500 = @production;
+
+        proxy_pass ${PRODUCTION_URL};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location @production {
+        proxy_pass ${PRODUCTION_URL};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location = /_phantom_check {
+        internal;
+        proxy_pass ${PHANTOM_URL}/api/v1/gateway/check;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 2s;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Cookie "";
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "${PHANTOM_API_KEY}";
+        proxy_set_header X-Phantom-Application "${PHANTOM_APPLICATION_ID}";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Original-URI $request_uri;
+    }
+
+    location @decoy {
+        rewrite ^ /api/v1/gateway/decoy? break;
+        proxy_pass ${PHANTOM_URL};
+        proxy_method POST;
+        proxy_read_timeout 15s;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "${PHANTOM_API_KEY}";
+        proxy_set_header X-Phantom-Application "${PHANTOM_APPLICATION_ID}";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Original-URI $request_uri;
+        proxy_set_header X-Original-Method $request_method;
+        proxy_set_header X-Original-Host $host;
+        proxy_set_header X-Original-Authorization $http_authorization;
+        # What would give PHANTOM away.
+        proxy_set_header Origin "";
+        proxy_hide_header Vary;
+        proxy_hide_header X-Powered-By;
+        proxy_hide_header X-Content-Type-Options;
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header Referrer-Policy;
+    }
+}

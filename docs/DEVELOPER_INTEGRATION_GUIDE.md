@@ -640,34 +640,28 @@ app.use(phantomMiddleware)
 
 ### Nginx reverse proxy pattern
 
-If you prefer to keep routing logic outside your application code, use Nginx with Lua
-(OpenResty) or use Nginx's `auth_request` to call PHANTOM, then act on the response header.
+This keeps the routing out of your application, and is the only pattern in which PHANTOM records what a
+diverted visitor does. Put nginx with [`gateway/default.conf.template`](../gateway/default.conf.template) in
+front of your application; the official nginx image fills in the four variables named at its top.
 
-```nginx
-# nginx.conf (conceptual — adapt to your setup)
-location / {
-    # Set a custom header from an upstream check
-    auth_request        /phantom-check;
-    auth_request_set    $phantom_decision $upstream_http_x_phantom_decision;
+1. nginx asks PHANTOM about every request (`auth_request`, `GET /api/v1/gateway/check`).
+2. PHANTOM scores it: detection rules on the path, and the highest risk of the events you sent for this
+   address in the last 30 minutes. A routing policy decides whether that is enough.
+3. Production requests go straight to your application. Diverted ones go through PHANTOM to the decoy, and the
+   address stays there until it has been quiet for 30 minutes.
 
-    if ($phantom_decision = "decoy") {
-        proxy_pass http://decoy-environment;
-        break;
-    }
+If PHANTOM does not answer, everything goes to production. To stop diverting, terminate the decoy.
 
-    proxy_pass http://production-backend;
-}
+An address is all PHANTOM has to go by, so everyone behind the same NAT is diverted together. The rule "Admin
+Endpoint Access" scores 0.6: use a `risk_score_threshold` above it unless nobody should open `/admin`.
+Passwords and other secrets that are posted to the decoy are not stored; those typed into an SSH decoy are.
 
-location /phantom-check {
-    internal;
-    proxy_pass          http://phantom-gateway-proxy;  # small sidecar that calls /gateway/probe
-    proxy_pass_request_body off;
-    proxy_set_header    Content-Length "";
-}
-```
-
-The sidecar proxy calls `POST /api/v1/gateway/probe`, reads `decision`, and echoes it
-back as `X-Phantom-Decision: decoy` or `X-Phantom-Decision: production`.
+| `environment_type` | What the decoy runs | How it is reached |
+|---|---|---|
+| `web_app` | Login page and fake admin page | Through the gateway |
+| `api_server` | Fake JSON API | Through the gateway |
+| `ssh_server` | [Cowrie](https://github.com/cowrie/cowrie), an SSH server with a fake shell | A public port of the Virtax cluster |
+| `database`, `custom` | The profile's `os_image`, as it is | `custom`: the first `http` entry of `exposed_services`, through the gateway |
 
 ---
 

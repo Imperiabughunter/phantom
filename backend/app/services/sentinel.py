@@ -1,8 +1,9 @@
 """SENTINEL service: event ingestion, detection, incident management."""
 from __future__ import annotations
 
+import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -10,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import audit
 from app.core.exceptions import NotFoundError
+from app.models.mixins import utcnow
 from app.models.sentinel import DetectionRule, Incident, SecurityEvent
 from app.schemas.sentinel import (
     DetectionRuleCreate, IncidentUpdate, SecurityEventCreate,
@@ -38,6 +40,14 @@ SYSTEM_RULES = [
         "conditions": {"event_type": "http_request", "threshold": 50, "window_minutes": 1},
         "severity": "high",
         "risk_score": 0.75,
+    },
+    {
+        "name": "Scanner Path",
+        "rule_type": "pattern",
+        "conditions": {"event_type": "http_request",
+                       "destination_pattern": r"/\.(env|git|aws|ssh)\b|/wp-(login|admin)|/phpmyadmin|/etc/passwd"},
+        "severity": "high",
+        "risk_score": 0.85,
     },
     {
         "name": "Suspicious File Submission",
@@ -98,15 +108,24 @@ async def evaluate_event(
 
         if rule.rule_type == "threshold":
             if conditions.get("event_type") == event.event_type:
-                matched_rule = True
+                since = utcnow() - timedelta(minutes=conditions.get("window_minutes", 10))
+                seen = (await db.execute(
+                    select(func.count()).select_from(SecurityEvent).where(
+                        SecurityEvent.organisation_id == org_id,
+                        SecurityEvent.event_type == event.event_type,
+                        SecurityEvent.source_ip == event.source_ip,
+                        SecurityEvent.created_at >= since,
+                    )
+                )).scalar_one()
+                matched_rule = seen >= conditions.get("threshold", 1)
 
         elif rule.rule_type == "pattern":
-            if conditions.get("event_type") and conditions["event_type"] == event.event_type:
-                matched_rule = True
-            if conditions.get("destination_pattern") and event.destination:
-                import re
-                if re.search(conditions["destination_pattern"], event.destination, re.IGNORECASE):
-                    matched_rule = True
+            # Every condition a rule names has to hold.
+            pattern = conditions.get("destination_pattern")
+            matched_rule = bool(conditions.get("event_type") or pattern) and (
+                conditions.get("event_type") in (None, event.event_type)
+                and (not pattern or bool(re.search(pattern, event.destination or "", re.IGNORECASE)))
+            )
 
         if matched_rule:
             matched.append(rule.id)
@@ -118,6 +137,22 @@ async def evaluate_event(
                     event.severity = rule.severity
 
     return max_score, matched
+
+
+async def source_risk(
+    db: AsyncSession, org_id: str, app_id: str, source_ip: str, path: str, minutes: int = 30,
+) -> float:
+    """How risky a request is: by what it asks for, and by what this address did to the application lately."""
+    recent = (await db.execute(
+        select(func.max(SecurityEvent.risk_score)).where(
+            SecurityEvent.organisation_id == org_id,
+            SecurityEvent.application_id == app_id,
+            SecurityEvent.source_ip == source_ip,
+            SecurityEvent.created_at >= utcnow() - timedelta(minutes=minutes),
+        )
+    )).scalar_one()
+    request = SecurityEvent(event_type="http_request", source_ip=source_ip, destination=path, severity="info")
+    return max(recent or 0.0, (await evaluate_event(db, request, org_id))[0])
 
 
 # ── Event ingestion ────────────────────────────────────────────────────────────

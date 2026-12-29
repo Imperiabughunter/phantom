@@ -1,0 +1,163 @@
+# Runs all of PHANTOM on one server. Only 127.0.0.1:5173 is published:
+# the app is young, lets anyone register and has had serious holes, so reach it over an SSH tunnel.
+name: phantom
+
+services:
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: phantom
+      POSTGRES_PASSWORD: ${PHANTOM_DB_PASSWORD:?}
+      POSTGRES_DB: phantom
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U phantom"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+  backend: &backend
+    image: phantom-backend
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM python:3.12-slim
+        RUN apt-get update && apt-get install -y --no-install-recommends libmagic1 && rm -rf /var/lib/apt/lists/*
+        WORKDIR /srv/backend
+        COPY backend/requirements.txt .
+        RUN pip install --no-cache-dir -r requirements.txt
+        COPY backend /srv/backend
+        COPY scripts /srv/scripts
+        RUN useradd -m phantom && mkdir /uploads && chown phantom /uploads
+        USER phantom
+    command: sh -c "python -m alembic upgrade head && exec python -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://phantom:${PHANTOM_DB_PASSWORD:?}@db:5432/phantom
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:?}
+      APP_ENV: production
+      APP_DEBUG: "false"
+      UPLOAD_DIR: /uploads
+      PHANTOM_INFRA_PROVIDER: ${PHANTOM_INFRA_PROVIDER:-mock}
+      VIRTAX_API: ${VIRTAX_API:-}
+      VIRTAX_API_KEY: ${VIRTAX_API_KEY:-}
+    volumes:
+      - uploads:/uploads
+      - decoy-ssh:/cowrie/cowrie-git/var:ro
+    networks: [default, decoys]
+    depends_on:
+      db: {condition: service_healthy}
+      decoy-ssh: {condition: service_started}  # it fills the volume first
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/v1/health')"]
+      interval: 5s
+      retries: 20
+
+  worker:
+    <<: *backend
+    command: python -m arq app.workers.WorkerSettings
+    healthcheck: {disable: true}
+    depends_on:
+      backend: {condition: service_healthy}
+
+  web:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM node:22-alpine AS build
+        WORKDIR /src
+        COPY frontend/package.json frontend/package-lock.json ./
+        RUN npm ci --ignore-scripts
+        COPY frontend ./
+        RUN npm run build
+        FROM nginx:alpine
+        COPY --from=build /src/dist /usr/share/nginx/html
+    restart: unless-stopped
+    ports: ["127.0.0.1:5173:80"]
+    configs:
+      - source: nginx
+        target: /etc/nginx/conf.d/default.conf
+    depends_on:
+      backend: {condition: service_healthy, restart: true}  # nginx looks up its address once
+
+  # The decoys that PHANTOM_INFRA_PROVIDER=mock talks to, in containers without a way out. A Virtax cluster runs
+  # the same services in microVMs and leaves these alone.
+  decoy-web:
+    image: python:3.13-alpine
+    command: sh -c "python /web.py 8080 web_app & exec python /web.py 8081 api_server"
+    user: "65534:65534"
+    read_only: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 200
+    volumes: ["./backend/app/decoys/web.py:/web.py:ro"]
+    networks: {decoys: {aliases: [decoy-8080, decoy-8081]}}
+
+  decoy-ssh:
+    image: cowrie/cowrie:3.1.13@sha256:fc0be12a90824fbda8d0b943a1402f23f75c001371b71b4021d7eef5fdbdddb6
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 200
+    environment: {COWRIE_HONEYPOT_LOGTYPE: plain}
+    volumes: [decoy-ssh:/cowrie/cowrie-git/var]
+    networks: {decoys: {aliases: [decoy-2222]}}
+
+  # Try the diversion: docker compose -f docker-compose.server.yml --profile gateway up -d
+  gateway:
+    profiles: [gateway]
+    image: nginx:alpine
+    restart: unless-stopped
+    ports: ["127.0.0.1:5180:80", "127.0.0.1:2222:2222"]
+    environment:
+      PRODUCTION_URL: ${PRODUCTION_URL:-http://demo-app}
+      PHANTOM_URL: http://backend:8000
+      PHANTOM_API_KEY: ${PHANTOM_GATEWAY_API_KEY:-}
+      PHANTOM_APPLICATION_ID: ${PHANTOM_GATEWAY_APPLICATION_ID:-}
+    volumes: ["./gateway:/etc/nginx/templates:ro"]
+    networks: [default, decoys]
+    depends_on:
+      backend: {condition: service_healthy, restart: true}  # nginx looks up its address once
+      demo-app: {condition: service_started}
+
+  demo-app:  # stands in for the application to protect
+    profiles: [gateway]
+    image: nginx:alpine
+    restart: unless-stopped
+
+networks:
+  decoys:
+    internal: true
+
+configs:
+  nginx:
+    content: |
+      server {
+        listen 80;
+        root /usr/share/nginx/html;
+        client_max_body_size 50m;
+        location / { try_files $$uri /index.html; }
+        location ~ ^/(api|b|ws|docs|redoc|openapi.json) {
+          proxy_pass http://backend:8000;
+          proxy_http_version 1.1;
+          proxy_read_timeout 240s;
+          proxy_set_header Host $$http_host;
+          proxy_set_header Upgrade $$http_upgrade;
+          proxy_set_header Connection "upgrade";
+        }
+      }
+
+volumes:
+  db:
+  uploads:
+  decoy-ssh:

@@ -791,6 +791,8 @@ authorised before PHANTOM interacts with any system, network, or device.
 
 ---
 
+Created for the Virtax Holiday Hackathon. Visit https://virtax.dev/hackathon to learn more.
+
 <div align="center">
 
 ```

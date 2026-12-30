@@ -192,9 +192,30 @@ async def reset_environment(
     ctx: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ):
-    return await ghost_service.reset_environment(
+    env = await ghost_service.reset_environment(
         db, ctx.organisation.id, environment_id, ctx.actor_id, _ip(request)
     )
+
+    # Re-capture the template point on the freshly-reset machine so fork mode
+    # continues to work after a reset.  Mirrors what provisioning does.
+    if (env.status == "running"
+            and settings.PHANTOM_DECOY_FORK
+            and env.template_point_id is None):
+        profile = await ghost_service.get_profile(db, ctx.organisation.id, env.profile_id)
+        if profile.environment_type in ghost_service._FORK_ELIGIBLE:
+            from app.modules.nerve.provider import get_provider
+            provider = get_provider()
+            point_name = f"template-{env.id[:8]}"
+            snap_result = await provider.create_snapshot(env.provider_resource_id, point_name)
+            if snap_result.status == "completed" and snap_result.resource_id:
+                env.template_point_id = snap_result.resource_id
+                await db.flush()
+                try:
+                    await ghost_service.fill_fork_pool(db, env, profile)
+                except Exception:
+                    pass
+
+    return env
 
 
 @router.post("/environments/{environment_id}/terminate", response_model=DecoyEnvironmentResponse)

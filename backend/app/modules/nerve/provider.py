@@ -568,23 +568,27 @@ class VirtaxProvider(BaseProvider):
     async def fork_machine(self, point_id: str, name: str, service: Service | None = None) -> OperationResult:
         """Create a new machine from an existing Virtax point with a fresh isolated network.
 
-        The point is a captured machine state produced by create_snapshot / client.machine.capture.
-        Virtax restores the full disk state; the new machine gets its own network with egress=False.
-        The service is waited-on before the result is returned, identical to _create.
+        Uses client.image.point(point_id) to retrieve the disk id the SDK requires for
+        FromPoint, then creates a new machine with egress=False on a fresh network.
+        A machine restored from a point does not inherit the original's network settings —
+        egress must be declared explicitly on every new NetDevice.
         """
         async def work(client):
-            # Retrieve the point to get its disk reference.
-            # client.machine.capture returns a Point whose .disk is the boot disk id.
-            # We create a new network for this fork so it is isolated from every other machine.
+            # Retrieve the disk id the SDK requires.
+            # client.image.point(point_id) returns the Point object whose .disk
+            # is the boot disk snapshot that FromPoint needs.
+            point = await client.image.point(point_id)
+            if not point or not point.disk:
+                raise RuntimeError(
+                    f"Point {point_id!r} has no disk — it may have been deleted or is not ready"
+                )
+
             network = await client.network.create(name=name, labels=LABELS)
             machine = None
             try:
-                # FromPoint restores the captured disk state onto a new machine.
-                # egress=False is set explicitly — a restored machine does not inherit the
-                # original's network settings; we must declare it on the new NetDevice.
                 command: list[str] = list(service.command or ()) if service else []
                 machine = await client.machine.create(
-                    virtax.FromPoint(point=point_id),
+                    virtax.FromPoint(disk=point.disk),
                     command=command[:1] or None,
                     args=command[1:] or None,
                     env=service.env if service else None,

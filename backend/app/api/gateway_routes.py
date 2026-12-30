@@ -181,7 +181,8 @@ async def check(
         _, env = await ghost.find_decoy(db, org_id, x_phantom_application, source_ip, risk)
         if not env or not ghost.http_port(env):
             return Response(status_code=204)
-        await ghost.open_session(db, env, source_ip, "http", user_agent, x_phantom_application)
+        await ghost.open_session(db, env, source_ip, "http", user_agent, x_phantom_application,
+                                   refill_pool=False)
         # Commit before answering: the decoy request arrives immediately after.
         await db.commit()
         # Write to Redis so the nginx stale cache has a companion server-side record.

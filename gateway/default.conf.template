@@ -6,19 +6,20 @@
 #   PHANTOM_API_KEY          an API key scoped to the organisation
 #   PHANTOM_APPLICATION_ID   the application id registered in PHANTOM
 #
-# Closed-circuit guarantee (Rule 4):
-#   PHANTOM is asked about every request via auth_request.
-#   - 204  → request goes to production.
-#   - 403  → request goes to the decoy (through PHANTOM).
-#   - 401  → auth failure (bad key / no key) → production.
-#            An unauthenticated unknown visitor must not be blocked.
-#   - 500/timeout → PHANTOM is down or slow.
-#            For addresses PHANTOM has never diverted: production (fail-open).
-#            For addresses PHANTOM previously diverted: stale 403 from cache
-#            (they stay out of production for up to SESSION_IDLE = 30 min).
+# Closed-circuit guarantee
+# ─────────────────────────
+# PHANTOM is asked about every request via auth_request to /_phantom_check.
 #
-# Unknown visitors always reach production when PHANTOM is down.
-# Diverted attackers stay diverted even when PHANTOM is unreachable.
+#   204  → production (normal visitor, risk below threshold)
+#   403  → @decoy    (address is diverted)
+#   401  → @production (bad or missing API key — fail open, never block users)
+#   500/502/504 (PHANTOM down or timeout):
+#     The /_phantom_check block caches 403 decisions for DECOY_SESSION_IDLE_MINUTES
+#     and serves them *stale* (proxy_cache_use_stale error timeout) while PHANTOM
+#     is unreachable.  So a previously-diverted address keeps getting 403 → @decoy.
+#     An address that was never diverted has no cache entry → nginx returns 504
+#     from auth_request → error_page 504 = @production → normal visitor reaches
+#     production. Unknown visitors are never blocked when PHANTOM is down.
 #
 # Remaining limit: an attacker who changes IP looks new until SENTINEL scores them again.
 
@@ -33,14 +34,9 @@ server {
     location / {
         auth_request /_phantom_check;
 
-        # 204 (production) — handled by the default proxy_pass below.
-        # 403 (decoy) — go to the decoy handler.
-        # 401 (bad/no key) — fail open to production, same as 500.
-        # 500 / timeout — use the cache.  Cached 403 → still diverted.
-        #                 No cache entry (unknown visitor) → production.
+        # Route based on auth_request result.
         error_page 403 = @decoy;
-        error_page 401 = @production;
-        error_page 500 502 504 = @check_stale;
+        error_page 401 500 502 504 = @production;
 
         proxy_pass ${PRODUCTION_URL};
         proxy_http_version 1.1;
@@ -61,7 +57,12 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # Primary check: ask PHANTOM, cache the result.
+    # Ask PHANTOM whether this address is diverted.
+    # The result is cached so that:
+    #   - a 403 for a known-diverted address is served stale when PHANTOM is down
+    #     (proxy_cache_use_stale error timeout), keeping the attacker in the decoy.
+    #   - a 204 is not cached (Cache-Control: no-store from PHANTOM), so new
+    #     legitimate visitors are never accidentally blocked by a stale entry.
     location = /_phantom_check {
         internal;
         proxy_pass ${PHANTOM_URL}/api/v1/gateway/check;
@@ -76,40 +77,14 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Original-URI $request_uri;
 
-        # Cache the decision keyed on (address, application).
-        # A 403 is cached for DECOY_SESSION_IDLE_MINUTES (default 30 min) and may be
-        # served stale for the same duration when PHANTOM is unreachable.
-        # A 204 is not cached (Cache-Control: no-store from PHANTOM).
+        # Cache 403 (diverted) decisions keyed on (address, application).
+        # Served stale for up to inactive=30m when PHANTOM is unreachable.
+        # 204 responses carry Cache-Control: no-store so they are never cached.
         proxy_cache             phantom_check;
         proxy_cache_key         "$remote_addr-${PHANTOM_APPLICATION_ID}";
         proxy_cache_valid       403 30m;
-        proxy_cache_use_stale   error timeout updating;
+        proxy_cache_use_stale   error timeout;
         proxy_cache_lock        on;
-    }
-
-    # Fallback when PHANTOM is unreachable: serve the cached decision if one exists.
-    # If no cache entry exists for this address, the visitor has never been diverted
-    # → send to production (fail-open for unknown visitors).
-    location @check_stale {
-        # Try the cache without hitting the upstream.
-        # If the cached entry is a 403 this will serve it; if there is no entry
-        # nginx returns 504 from here and the outer error_page sends to @production.
-        error_page 504 = @production;
-        proxy_pass ${PHANTOM_URL}/api/v1/gateway/check;
-        proxy_connect_timeout 0s;    # do not wait for PHANTOM at all
-        proxy_read_timeout 0s;
-        proxy_cache             phantom_check;
-        proxy_cache_key         "$remote_addr-${PHANTOM_APPLICATION_ID}";
-        proxy_cache_use_stale   any;
-        proxy_cache_lock        off;
-        proxy_pass_request_body off;
-        proxy_set_header Content-Length "";
-        proxy_set_header Cookie "";
-        proxy_set_header Authorization "";
-        proxy_set_header X-API-Key "${PHANTOM_API_KEY}";
-        proxy_set_header X-Phantom-Application "${PHANTOM_APPLICATION_ID}";
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Original-URI $request_uri;
     }
 
     location @decoy {

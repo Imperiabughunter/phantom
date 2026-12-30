@@ -17,6 +17,7 @@ from sqlalchemy import select
 from app.core.config import settings
 from app.decoys.web import Decoy
 from app.models.ghost import DecoyEnvironment, DecoyFork, DecoySession
+from app.models.mixins import utcnow
 from app.modules.nerve.provider import MockProvider
 
 ATTACKER_A = "203.0.113.10"
@@ -239,20 +240,25 @@ async def test_fork_from_nonexistent_point_fails_gracefully():
 
 
 @pytest.mark.asyncio
-async def test_pool_empty_falls_back_to_shared(fork_env, client, monkeypatch):
+async def test_pool_empty_falls_back_to_shared(fork_env, client, monkeypatch, db_session):
     """When the pool is exhausted the session still opens — using the shared machine."""
-    # Drain the pool by claiming all ready forks manually.
-    monkeypatch.setattr(settings, "DECOY_FORK_POOL_SIZE", 0)
-    monkeypatch.setattr(settings, "DECOY_FORK_MAX", 0)  # cap=0 prevents new forks
+    # First consume all ready forks by diverting two attackers.
+    # The pool starts at DECOY_FORK_POOL_SIZE=2, so after two diversions it's empty.
+    assert await fork_env.do_diverts(ATTACKER_A)
+    assert await fork_env.do_diverts(ATTACKER_B)
 
-    # Divert a third attacker when pool is at cap.
+    # Now cap new fork creation so the pool cannot be refilled.
+    monkeypatch.setattr(settings, "DECOY_FORK_POOL_SIZE", 0)
+    monkeypatch.setattr(settings, "DECOY_FORK_MAX", 0)
+
+    # A third attacker should fall back to the shared environment gracefully.
     NEW_IP = "198.51.100.99"
-    await fork_env.do_diverts(NEW_IP)
+    assert await fork_env.do_diverts(NEW_IP)
 
     sessions = (await client.get("/api/v1/ghost/sessions",
                                  headers=fork_env.headers)).json()["items"]
     new_session = next(s for s in sessions if s["source_ip"] == NEW_IP)
-    # No fork — fell back gracefully.
+    # No fork — fell back gracefully to the shared decoy.
     assert new_session["fork_id"] is None
 
 
@@ -413,3 +419,66 @@ async def test_delete_point_safe_on_missing():
     provider = MockProvider()
     result = await provider.delete_point("mock-s-doesnotexist")
     assert result.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_pool_refills_after_each_claim(fork_env, client, monkeypatch):
+    """The pool is topped up after every claim so a 3rd and 4th attacker also get forks."""
+    # Pool starts at 2. Divert five attackers sequentially.
+    ips = [f"203.0.113.{i}" for i in range(1, 6)]
+    for ip in ips:
+        result = await fork_env.do_diverts(ip)
+        assert result, f"Divert failed for {ip}"
+
+    sessions = (await client.get("/api/v1/ghost/sessions",
+                                 headers=fork_env.headers)).json()["items"]
+    # Every session should have a fork (pool refilled after each claim).
+    no_fork = [s for s in sessions if s["fork_id"] is None]
+    assert not no_fork, (
+        f"{len(no_fork)} session(s) had no fork — pool was not refilled: "
+        + str([s["source_ip"] for s in no_fork])
+    )
+    # All fork machine ids are distinct.
+    machine_ids = [s["fork_machine_id"] for s in sessions]
+    assert len(set(machine_ids)) == len(machine_ids), "Duplicate fork machine ids detected"
+
+
+@pytest.mark.asyncio
+async def test_expired_session_fork_captured_by_end_sessions(
+    fork_env, client, db_session, monkeypatch
+):
+    """end_sessions captures and terminates forks of idle sessions."""
+    from app.services.ghost import end_sessions, get_session, _session_idle
+    from datetime import timedelta
+
+    assert await fork_env.do_diverts(ATTACKER_A)
+    await fork_env.do_decoy(uri="/.env")  # record activity
+
+    sessions_resp = (await client.get("/api/v1/ghost/sessions",
+                                      headers=fork_env.headers)).json()["items"]
+    sid = next(s["id"] for s in sessions_resp if s["source_ip"] == ATTACKER_A)
+
+    # Wind the session's updated_at back past the idle window so end_sessions picks it up.
+    from app.models.ghost import DecoySession
+    from sqlalchemy import update as sa_update
+    stale_time = utcnow() - _session_idle() - timedelta(seconds=10)
+    await db_session.execute(
+        sa_update(DecoySession)
+        .where(DecoySession.id == sid)
+        .values(updated_at=stale_time)
+    )
+    await db_session.flush()
+
+    # end_sessions should capture the fork and terminate it.
+    ended = await end_sessions(db_session)
+    assert ended >= 1
+
+    # Session is now ended.
+    s = await get_session(db_session, fork_env.headers.get("X-Organisation-Id", ""), sid)
+    # Can't easily get org_id from headers here; use the route instead.
+    session_data = (await client.get(f"/api/v1/ghost/sessions/{sid}",
+                                     headers=fork_env.headers)).json()
+    assert session_data["status"] == "ended"
+
+    # Fork was captured (has activity) or terminated (no activity).
+    assert session_data["fork_capture_status"] in ("captured", "terminated", "capture_failed")

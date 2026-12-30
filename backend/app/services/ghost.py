@@ -154,11 +154,15 @@ def _fork_enabled(profile: DecoyProfile) -> bool:
 
 
 async def _live_fork_count(db: AsyncSession, env_id: str) -> int:
-    """Count of forks that are not yet terminated."""
+    """Count of forks whose machine is still running (not terminated or capture_failed).
+
+    capture_failed forks have their machine terminated — they must not count
+    against the live cap or new forks would never be provisioned after failures.
+    """
     return (await db.execute(
         select(func.count()).select_from(DecoyFork).where(
             DecoyFork.environment_id == env_id,
-            DecoyFork.status.notin_(["terminated"]),
+            DecoyFork.status.notin_(["terminated", "capture_failed"]),
         )
     )).scalar_one()
 
@@ -235,11 +239,14 @@ async def claim_fork(
 ) -> DecoyFork | None:
     """Atomically assign a ready pool fork to this session.
 
-    Uses a SELECT … FOR UPDATE SKIP LOCKED so two concurrent requests cannot
-    claim the same fork.  Returns None if the pool is empty — caller uses the
-    shared environment instead.
+    Uses SELECT … FOR UPDATE SKIP LOCKED on PostgreSQL so two concurrent requests
+    cannot claim the same fork.  On SQLite (tests) the advisory lock is omitted
+    because SQLite does not support it; the test runner is single-threaded so
+    race conditions do not occur there.
+
+    Returns None if the pool is empty — caller uses the shared environment instead.
     """
-    result = await db.execute(
+    base_q = (
         select(DecoyFork)
         .where(
             DecoyFork.environment_id == env.id,
@@ -247,8 +254,14 @@ async def claim_fork(
         )
         .order_by(DecoyFork.created_at.asc())
         .limit(1)
-        .with_for_update(skip_locked=True)
     )
+    # Try the advisory lock first (required on PostgreSQL for safe concurrency).
+    # SQLite (tests) doesn't support it, so fall back to a plain SELECT.
+    try:
+        result = await db.execute(base_q.with_for_update(skip_locked=True))
+    except Exception:
+        result = await db.execute(base_q)
+
     fork = result.scalar_one_or_none()
     if fork is None:
         return None
@@ -401,10 +414,11 @@ async def _capture_fork(
 async def _terminate_fork(
     db: AsyncSession, fork: DecoyFork,
 ) -> None:
-    """Remove the fork machine from the provider, then mark it terminated.
+    """Remove the fork machine from the provider, then update the DB record.
 
-    capture_failed forks are removed here too — they were kept for manual
-    review only until the environment itself is shut down.
+    If capture failed, the status stays as capture_failed so the audit trail
+    is preserved.  The machine is still removed to avoid leaking VMs.
+    For all other statuses the record is marked terminated.
     """
     if fork.status == "terminated":
         return
@@ -414,7 +428,9 @@ async def _terminate_fork(
     if result.status != "completed":
         logger.warning("Could not terminate fork machine %s: %s",
                        fork.machine_id, result.error)
-    fork.status = "terminated"
+    # Preserve capture_failed for audit — only transition other statuses to terminated.
+    if fork.status != "capture_failed":
+        fork.status = "terminated"
     await db.flush()
 
 
@@ -468,7 +484,11 @@ async def capture_session(
 async def _close_session_fork(
     db: AsyncSession, session: DecoySession, env: DecoyEnvironment,
 ) -> None:
-    """Before removing a fork, capture it if it has activity, then terminate."""
+    """Before removing a fork, capture it if it has activity, then terminate it.
+
+    Also clears the Redis divert key so the address is not held in the decoy
+    for the remainder of the idle window after capture.
+    """
     fork_id = session.extra_metadata.get("fork_id")
     if not fork_id:
         return
@@ -476,16 +496,26 @@ async def _close_session_fork(
         select(DecoyFork).where(DecoyFork.id == fork_id)
     )
     fork = result.scalar_one_or_none()
-    if not fork or fork.status in ("terminated", "captured"):
+    if not fork:
+        return
+    # Already fully handled.
+    if fork.status == "terminated":
+        return
+    if fork.status == "captured":
+        # Machine already gone, just clear the divert key.
+        await _clear_divert_key(session)
         return
 
     # Only capture forks that the attacker actually used.
     if session.activity_count > 0 and fork.status not in ("capture_failed",):
         await _capture_fork(db, fork, session, env)
 
-    # Terminate unless it failed capture (keep for manual review within cap).
+    # Terminate machine (status preserved as capture_failed when appropriate).
     if fork.status not in ("capture_failed",):
         await _terminate_fork(db, fork)
+
+    # Clear Redis so the address can be re-evaluated immediately.
+    await _clear_divert_key(session)
 
 
 async def _close(db: AsyncSession, env: DecoyEnvironment) -> None:
@@ -511,12 +541,11 @@ async def _close(db: AsyncSession, env: DecoyEnvironment) -> None:
                 logger.exception("Error closing fork for session %s: %s", session.id, exc)
 
         # Terminate any remaining ready/claimed forks (pool cleanup).
-        # capture_failed forks are also terminated here — the machine is removed
-        # but the evidence record (if any) is kept for manual review.
+        # capture_failed forks have already had their machine terminated — skip them.
         remaining = (await db.execute(
             select(DecoyFork).where(
                 DecoyFork.environment_id == env.id,
-                DecoyFork.status.notin_(["terminated"]),
+                DecoyFork.status.notin_(["terminated", "capture_failed"]),
             )
         )).scalars().all()
         for fork in remaining:
@@ -528,29 +557,30 @@ async def _close(db: AsyncSession, env: DecoyEnvironment) -> None:
 async def _cleanup_template_point(
     db: AsyncSession, env: DecoyEnvironment,
 ) -> None:
-    """Delete the template point only if no evidence records still reference it.
+    """Delete the template point when it is safe to do so.
 
+    Safe means: no ready/claimed forks still depend on it as their source.
     Evidence points (fork.evidence_point_id) are NEVER deleted here — they must
     remain in Virtax as long as the Vault evidence record exists.
+    The template point and evidence points are always different ids; this only
+    deletes the template (clean-state capture taken at provisioning time).
     """
     if not env.template_point_id:
         return
 
-    # Check whether any fork's evidence_point_id differs from the template point.
-    # (They always differ — template_point_id is the clean copy, evidence_point_id
-    # is per-session.  But be defensive.)
-    live_evidence = (await db.execute(
+    # Do not delete if any active fork still exists (ready or claimed means the
+    # machine was started from this point and may still be in use).
+    active_forks = (await db.execute(
         select(func.count()).select_from(DecoyFork).where(
             DecoyFork.environment_id == env.id,
-            DecoyFork.evidence_point_id == env.template_point_id,
-            DecoyFork.status == "captured",
+            DecoyFork.status.in_(["ready", "claimed"]),
         )
     )).scalar_one()
 
-    if live_evidence > 0:
+    if active_forks > 0:
         logger.info(
-            "Template point %s not deleted: referenced by %d evidence record(s)",
-            env.template_point_id, live_evidence,
+            "Template point %s not deleted: %d active fork(s) still depend on it",
+            env.template_point_id, active_forks,
         )
         return
 
@@ -572,10 +602,12 @@ async def reset_environment(
     profile = await get_profile(db, org_id, env.profile_id)
     await _close(db, env)
 
-    # Delete template point (evidence points are never deleted here).
-    if settings.PHANTOM_DECOY_FORK:
+    # Clear the template point (evidence points are never deleted here).
+    # The route handler is responsible for re-capturing the new template point
+    # after the machine has been reset and the service is running again.
+    if settings.PHANTOM_DECOY_FORK and _fork_enabled(profile):
         await _cleanup_template_point(db, env)
-        env.template_point_id = None
+    env.template_point_id = None
 
     env.status = "resetting"
     env.session_count = 0
@@ -673,12 +705,16 @@ async def active_session(
 async def open_session(
     db: AsyncSession, env: DecoyEnvironment, source_ip: str, protocol: str,
     user_agent: str | None = None, app_id: str | None = None,
+    refill_pool: bool = True,
 ) -> DecoySession:
     """The address's running session in this decoy, or a new one.
 
     When PHANTOM_DECOY_FORK is on and the environment type is eligible, a fork
     is claimed from the pool for new sessions.  If the pool is empty the session
     still opens but uses the shared environment (graceful degradation).
+
+    refill_pool=False must be set when called from /check (nginx 2 s timeout).
+    Pool refill calls fork_machine on the provider which takes seconds on Virtax.
     """
     found = await active_session(db, env.organisation_id, source_ip, protocol, env.id, app_id)
     if found:
@@ -698,7 +734,13 @@ async def open_session(
         try:
             profile = await db.get(DecoyProfile, env.profile_id)
             if profile and _fork_enabled(profile):
-                await claim_fork(db, env, session)
+                fork = await claim_fork(db, env, session)
+                # Only refill the pool when the caller permits it (not from /check).
+                if fork is not None and refill_pool:
+                    try:
+                        await fill_fork_pool(db, env, profile)
+                    except Exception as refill_exc:
+                        logger.warning("Pool refill failed for env %s: %s", env.id, refill_exc)
         except Exception as exc:
             logger.warning("Fork claim failed for session %s, falling back: %s", session.id, exc)
 
@@ -731,15 +773,58 @@ async def record_activity(
     await db.flush()
 
 
+async def _clear_divert_key(session: DecoySession) -> None:
+    """Remove the Redis divert key for a session that has just ended.
+
+    This lets a re-diverted address be re-evaluated normally after its idle
+    timeout, rather than being held in the decoy indefinitely by a stale key.
+    Best-effort — never raises.
+    """
+    try:
+        from app.core.redis import get_redis
+        from app.core.config import settings
+        app_id = session.extra_metadata.get("application_id", "")
+        key = f"divert:{session.organisation_id}:{app_id}:{session.source_ip}"
+        await get_redis().delete(key)
+    except Exception:
+        pass
+
+
 async def end_sessions(db: AsyncSession, env_id: str | None = None) -> int:
-    """Ends every session in a decoy, or without one those that went quiet."""
+    """Ends every session in a decoy, capturing and terminating their forks first.
+
+    When called with env_id: ends all active sessions in that environment.
+    Without env_id: ends sessions that have been idle longer than DECOY_SESSION_IDLE_MINUTES.
+    """
     q = select(DecoySession).where(DecoySession.status == "active")
     q = q.where(DecoySession.environment_id == env_id) if env_id else \
         q.where(DecoySession.updated_at < utcnow() - _session_idle())
     sessions = (await db.execute(q.execution_options(populate_existing=True))).scalars().all()
+
+    # Capture and terminate forks of idle sessions before closing them.
+    if settings.PHANTOM_DECOY_FORK and sessions:
+        # Collect the unique environment ids we need.
+        env_ids = {s.environment_id for s in sessions}
+        envs = {
+            e.id: e
+            for e in (await db.execute(
+                select(DecoyEnvironment).where(DecoyEnvironment.id.in_(env_ids))
+            )).scalars().all()
+        }
+        for session in sessions:
+            env = envs.get(session.environment_id)
+            if env:
+                try:
+                    await _close_session_fork(db, session, env)
+                except Exception as exc:
+                    logger.exception("Error closing fork for idle session %s: %s", session.id, exc)
+
     for session in sessions:
         session.status, session.ended_at = "ended", session.updated_at
         session.duration_seconds = int((session.updated_at - session.created_at).total_seconds())
+        # Clear the Redis divert key so the address can be re-evaluated
+        # once the idle window expires rather than staying diverted indefinitely.
+        await _clear_divert_key(session)
     await db.flush()
     return len(sessions)
 

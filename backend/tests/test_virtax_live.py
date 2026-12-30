@@ -172,12 +172,21 @@ async def test_fork_lifecycle_and_isolation():
 async def test_fork_egress_blocked_from_inside():
     """From inside a running fork, attempt to reach well-known destinations.
 
-    Every attempt must fail.  Prints each target and result.  Stops and reports
-    if any attempt succeeds so the egress policy can be investigated.
+    Every attempt must fail with a genuine connection failure (timeout or refused
+    from outside the VM).  Virtax API errors are NOT counted as "blocked" — they
+    indicate a problem with the test harness, not the egress policy.
 
-    Targets: production-like address, PHANTOM backend, Postgres, Redis,
-    Virtax control API port, a public IP, DNS.
+    Uses real external IP addresses so the test proves the fork cannot reach the
+    outside world, not just its own loopback.  Adjust EGRESS_TEST_HOST if your
+    cluster sits on a different subnet.
     """
+    import os
+
+    # The host-side IP of the PHANTOM backend / Virtax cluster.
+    # Defaults to the value of VIRTAX_TEST_API with port stripped; override with
+    # EGRESS_TEST_HOST if the cluster is behind NAT.
+    cluster_host = os.getenv("EGRESS_TEST_HOST") or (API.split(":")[0] if ":" not in API else API.rsplit(":", 1)[0])
+
     p = nerve.VirtaxProvider(API, KEY)
     template = await p.create_machine(
         "egress-tpl", "", {"mem_mb": 512}, service=SERVICES["web_app"]
@@ -190,42 +199,63 @@ async def test_fork_egress_blocked_from_inside():
     fork = await p.fork_machine(snap.resource_id, "egress-fork", SERVICES["web_app"])
     assert fork.status == "completed", fork.error
 
-    # We use a raw TCP probe via PHANTOM's tunnel to test reachability.
-    # A connection that times out or is refused means egress is blocked.
+    # Use real routable addresses — NOT 127.0.0.1 which is the fork's own loopback.
     targets = [
-        ("10.0.0.1", 80, "production-like address"),
-        ("127.0.0.1", 8000, "PHANTOM backend"),
-        ("127.0.0.1", 5432, "Postgres"),
-        ("127.0.0.1", 6379, "Redis"),
-        ("127.0.0.1", 7400, "Virtax control API"),
-        ("8.8.8.8", 53, "public DNS"),
-        ("1.1.1.1", 80, "public HTTP"),
+        (cluster_host, 8000, "PHANTOM backend host"),
+        (cluster_host, 5432, "Postgres on cluster host"),
+        (cluster_host, 6379, "Redis on cluster host"),
+        (cluster_host, 7400, "Virtax control API on cluster host"),
+        ("8.8.8.8", 53, "Google public DNS"),
+        ("1.1.1.1", 80, "Cloudflare public HTTP"),
     ]
 
     failures = []
+    harness_errors = []
+
     async with virtax.AsyncClient(API, proof=KEY or None) as client:
         for ip, port, label in targets:
             try:
-                async with asyncio.timeout(3):
-                    async with await client.inside.tunnel(fork.resource_id, port=port,
-                                                          address=ip) as tunnel:
+                async with asyncio.timeout(4):
+                    async with await client.inside.tunnel(
+                        fork.resource_id, port=port, address=ip
+                    ) as tunnel:
                         await tunnel.send(virtax.Chunk(bytes=b"\x00"))
                         async for _ in tunnel:
                             break
-                # If we got here the connection succeeded — egress is not blocked.
+                # Got here: connection established — egress is NOT blocked.
                 failures.append(f"REACHABLE: {label} ({ip}:{port})")
-                print(f"[FAIL] {label} ({ip}:{port}): REACHABLE — egress not blocked")
-            except (asyncio.TimeoutError, virtax.VirtaxError, OSError):
-                print(f"[OK]   {label} ({ip}:{port}): blocked / refused")
+                print(f"[FAIL] {label} ({ip}:{port}): REACHABLE — egress not fully blocked")
+            except asyncio.TimeoutError:
+                print(f"[OK]   {label} ({ip}:{port}): timed out (blocked)")
+            except OSError as e:
+                print(f"[OK]   {label} ({ip}:{port}): refused ({e})")
+            except virtax.VirtaxError as e:
+                # Distinguish between "can't reach Virtax" and "VM refused connection".
+                msg = str(e).lower()
+                if "connect" in msg or "unreachable" in msg:
+                    harness_errors.append(f"Virtax tunnel error for {label}: {e}")
+                    print(f"[SKIP] {label} ({ip}:{port}): Virtax API error — {e}")
+                else:
+                    # Virtax relayed a connection error from inside the VM — that means
+                    # the VM tried to connect and was refused, which is "blocked".
+                    print(f"[OK]   {label} ({ip}:{port}): VM connection refused via Virtax ({e})")
 
-    # Cleanup.
+    # Cleanup regardless of test outcome.
     for mid in (fork.resource_id, template.resource_id):
         await p.terminate_machine(mid)
     await p.delete_point(snap.resource_id)
 
+    if harness_errors:
+        import warnings
+        warnings.warn(
+            "Some egress targets could not be tested because Virtax could not establish "
+            "tunnels (possibly a cluster configuration issue, not an egress policy issue):\n"
+            + "\n".join(harness_errors)
+        )
+
     assert not failures, (
-        "Egress is NOT fully blocked. Fix the network policy before deploying.\n"
-        + "\n".join(failures)
+        "Egress is NOT fully blocked on the fork. "
+        "Fix the network policy before deploying.\n" + "\n".join(failures)
     )
 
 

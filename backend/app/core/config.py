@@ -50,6 +50,18 @@ class Settings(BaseSettings):
     VIRTAX_API: str = ""
     VIRTAX_API_KEY: str = ""
 
+    # Decoy fork feature (PHANTOM_DECOY_FORK=true enables per-attacker private copies)
+    # Only web_app and api_server decoys are forked; SSH is unchanged.
+    PHANTOM_DECOY_FORK: bool = False
+    # Number of warm forks kept ready per environment (refilled in the background)
+    DECOY_FORK_POOL_SIZE: int = 2
+    # Hard cap: total live fork machines per environment at any one time
+    DECOY_FORK_MAX: int = 10
+    # Minutes a session may be idle before it expires and the address is re-admitted
+    DECOY_SESSION_IDLE_MINUTES: int = 30
+    # Maximum number of session activity records kept per session (flood protection)
+    DECOY_MAX_ACTIVITY: int = 1000
+
     # AI
     AI_PROVIDER: str = "rule_based"
     # Options: rule_based | openai | claude | openrouter

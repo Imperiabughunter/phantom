@@ -19,7 +19,7 @@ The user is responsible for ensuring that their configuration and use of PHANTOM
 comply with applicable laws, regulations, contracts, privacy obligations, and
 third-party rights.
 
-The PHANTOM developers do not grant users permission to access or interact with
+The PHANTOM developer do not grant users permission to access or interact with
 systems belonging to other parties.
 
 The user must not interpret the availability of any PHANTOM feature as permission

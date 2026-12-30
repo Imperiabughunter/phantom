@@ -46,3 +46,4 @@ alembic/versions/*.py
 
 # Extra files
 master-prompt.txt
+phantom_capture_prompt.md

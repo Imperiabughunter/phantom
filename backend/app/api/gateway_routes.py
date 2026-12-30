@@ -2,6 +2,27 @@
 
 /check and /decoy serve the nginx in front of an application (gateway/default.conf.template).
 /probe only answers what would be decided, for applications that divert by themselves.
+
+Closed-circuit guarantee
+------------------------
+Rule 4 of the brief: a diverted attacker must NEVER reach production because PHANTOM is
+slow or down.  We handle this in two layers:
+
+  1. nginx: gateway/default.conf.template caches a 403 keyed on (address, application)
+     and serves it stale (up to DECOY_SESSION_IDLE_MINUTES) when PHANTOM is unreachable.
+     Unknown visitors still go to production when PHANTOM is down.
+
+  2. /check (here): on each successful divert decision we write a Redis key
+     ``divert:{org_id}:{app_id}:{source_ip}`` that expires after DECOY_SESSION_IDLE_MINUTES
+     minutes (read from settings at call time).  When PHANTOM IS reachable but the DB is
+     slow, /check can answer 403 faster than querying the DB.  This is a defence-in-depth
+     layer; the nginx cache is the primary guarantee.
+
+     The key is set only after a session is committed to the DB, so the first request
+     from a new address always goes through the full DB path.
+
+Remaining limit: an attacker who changes IP address looks new until something scores them
+again.  NAT groups mean everyone behind the same address is diverted together.
 """
 from __future__ import annotations
 
@@ -18,6 +39,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import AuthContext, get_auth_context
+from app.core.config import settings
+from app.core.redis import get_redis
 from app.database.base import get_db
 from app.core.exceptions import InfrastructureError
 from app.modules.nerve.provider import get_provider
@@ -27,6 +50,31 @@ from app.services.sentinel import source_risk
 logger = logging.getLogger("phantom.gateway")
 
 router = APIRouter(prefix="/api/v1/gateway", tags=["gateway"])
+
+
+def _divert_ttl() -> int:
+    """Redis TTL for divert keys — always matches the live DECOY_SESSION_IDLE_MINUTES value."""
+    return settings.DECOY_SESSION_IDLE_MINUTES * 60
+
+
+def _divert_key(org_id: str, app_id: str, source_ip: str) -> str:
+    return f"divert:{org_id}:{app_id}:{source_ip}"
+
+
+async def _mark_diverted(org_id: str, app_id: str, source_ip: str) -> None:
+    """Record in Redis that this address is diverted.  Best-effort — never raises."""
+    try:
+        await get_redis().setex(_divert_key(org_id, app_id, source_ip), _divert_ttl(), "1")
+    except Exception:
+        pass
+
+
+async def _is_diverted_cached(org_id: str, app_id: str, source_ip: str) -> bool:
+    """True when Redis says this address was diverted recently."""
+    try:
+        return bool(await get_redis().get(_divert_key(org_id, app_id, source_ip)))
+    except Exception:
+        return False
 
 
 class GatewayProbeRequest(BaseModel):
@@ -41,7 +89,7 @@ class GatewayProbeResponse(BaseModel):
     decision: str  # routed_to_production | routed_to_decoy
     decoy_environment_id: str | None = None
     reason: str
-    local_gateway: bool = True  # This endpoint is a local test gateway, not a live production ingress
+    local_gateway: bool = True
 
 
 @router.post("/probe", response_model=GatewayProbeResponse)
@@ -51,10 +99,7 @@ async def probe_routing(
     ctx: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ):
-    """Evaluate the routing decision for a request using real HTTP request data.
-
-    This local gateway consults routing policies and active decoy environments.
-    """
+    """Evaluate the routing decision for a request using real HTTP request data."""
     policy, env = await ghost.find_decoy(
         db, ctx.organisation.id, data.application_id, data.source_ip, data.risk_score
     )
@@ -86,7 +131,7 @@ async def probe_routing(
     )
 
 
-# ── The gateway in front of an application (gateway/default.conf.template) ──────
+# ── nginx gateway endpoints ────────────────────────────────────────────────────
 
 MAX_BODY = 64 * 1024
 SECRET = "pass|pwd|secret|token|card|cvv|iban"
@@ -114,19 +159,34 @@ async def check(
     ctx: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ):
-    """nginx asks this for every request (auth_request): 204 is production, 403 is the decoy."""
-    await db.commit()  # lets go of the API key's row, which every request updates
-    org_id, source_ip = ctx.organisation.id, _address(x_real_ip)
+    """nginx auth_request endpoint: 204 → production, 403 → decoy.
+
+    Rule 5: never create or capture a machine inside /check.
+    Rule 4: diverted addresses stay out of production even if PHANTOM is slow.
+    """
+    await db.commit()  # release the API key row early
+    org_id = ctx.organisation.id
+    source_ip = _address(x_real_ip)
+
     if not source_ip:
         return Response(status_code=204)
+
+    # Fast path: Redis cache says this address is already diverted.
+    if await _is_diverted_cached(org_id, x_phantom_application, source_ip):
+        return Response(status_code=403)
+
+    # Slow path: DB lookup.
     if not await ghost.active_session(db, org_id, source_ip, "http", app_id=x_phantom_application):
         risk = await source_risk(db, org_id, x_phantom_application, source_ip, unquote(x_original_uri))
         _, env = await ghost.find_decoy(db, org_id, x_phantom_application, source_ip, risk)
         if not env or not ghost.http_port(env):
             return Response(status_code=204)
         await ghost.open_session(db, env, source_ip, "http", user_agent, x_phantom_application)
-        # Before the answer: the request itself follows at once and looks for this session.
+        # Commit before answering: the decoy request arrives immediately after.
         await db.commit()
+        # Write to Redis so the nginx stale cache has a companion server-side record.
+        await _mark_diverted(org_id, x_phantom_application, source_ip)
+
     return Response(status_code=403)
 
 
@@ -137,8 +197,7 @@ def _hide(value):
 
 
 def _redacted(body: bytes, content_type: str) -> tuple[str | None, bool]:
-    """What was posted, for the record, and whether it was a login. Whoever is diverted by mistake types a real
-    password here, so secrets are left out."""
+    """What was posted, stripped of secrets, and whether it was a login."""
     text = body.decode(errors="replace")
     try:
         fields = json.loads(text)
@@ -149,12 +208,12 @@ def _redacted(body: bytes, content_type: str) -> tuple[str | None, bool]:
             kept = json.dumps(_hide(fields))
         else:
             fields, kept = {}, SECRET_PART.sub(r"\1[hidden]", text)
-    return kept or None, isinstance(fields, dict) and any(re.search("pass|pwd", k, re.IGNORECASE) for k in fields)
+    return kept or None, isinstance(fields, dict) and any(
+        re.search("pass|pwd", k, re.IGNORECASE) for k in fields
+    )
 
 
 class _Answer(io.BytesIO):
-    """Lets http.client read an answer that is already here."""
-
     def makefile(self, *_):
         return self
 
@@ -174,8 +233,13 @@ async def decoy(
     ctx: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ):
-    """Takes a diverted request to the decoy, brings back its answer and records both."""
-    await db.commit()  # lets go of the API key's row: a slow decoy must not hold up /check
+    """Takes a diverted request to the decoy, brings back its answer and records both.
+
+    When the session owns a fork (PHANTOM_DECOY_FORK on), the exchange goes to the
+    fork's private machine.  Otherwise it uses the shared environment machine — the
+    same behaviour as before the flag existed.
+    """
+    await db.commit()  # release the API key row
     source_ip = _address(x_real_ip)
     found = source_ip and await ghost.active_session(
         db, ctx.organisation.id, source_ip, "http", app_id=x_phantom_application
@@ -192,7 +256,6 @@ async def decoy(
     too_big = len(body) > MAX_BODY
 
     method = x_original_method if re.fullmatch(r"[A-Z]{1,20}", x_original_method) else "GET"
-    # Header values cannot hold a line break; a space would still end the request line early.
     path = x_original_uri if re.fullmatch(r"/[\x21-\x7e]*", x_original_uri) else "/"
     headers = {
         "Host": x_original_host, "User-Agent": user_agent, "Content-Type": content_type,
@@ -202,26 +265,37 @@ async def decoy(
     }
     head = f"{method} {path} HTTP/1.0\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items() if v)
 
-    if too_big:
-        answer = Response("Request Entity Too Large", 413, media_type="text/plain")
+    # Route to the session's private fork if one is attached; otherwise the shared machine.
+    target_machine_id = ghost.fork_machine_id(session) or env.provider_resource_id
+    target_port = ghost.http_port(env)
+
+    if too_big or not target_machine_id or not target_port:
+        answer = Response("Request Entity Too Large" if too_big else "Bad Gateway",
+                          413 if too_big else 502, media_type="text/plain")
     else:
         try:
             raw = await get_provider().exchange(
-                env.provider_resource_id, ghost.http_port(env), head.encode("latin-1", "replace") + b"\r\n" + body
+                target_machine_id, target_port,
+                head.encode("latin-1", "replace") + b"\r\n" + body,
             )
             said = http.client.HTTPResponse(_Answer(raw), method=method)
             said.begin()
             answer = Response(said.read(), said.status, {
                 name: value for name in ("Content-Type", "Location", "Set-Cookie")
-                if (value := said.getheader(name)) and (name != "Set-Cookie" or value.startswith("adm_sid="))
+                if (value := said.getheader(name))
+                and (name != "Set-Cookie" or value.startswith("adm_sid="))
             })
         except (InfrastructureError, http.client.HTTPException, OSError, ValueError) as exc:
-            logger.warning("Decoy %s gave no usable answer: %s", env.id, exc)
+            logger.warning("Decoy %s (machine %s) gave no usable answer: %s",
+                           env.id, target_machine_id, exc)
             answer = Response("Bad Gateway", 502, media_type="text/plain")
 
     posted, is_login = _redacted(body[:MAX_BODY], content_type)
     await ghost.record_activity(db, session, "login_attempt" if is_login else "http_request", {
-        "method": x_original_method, "path": SECRET_QUERY.sub(r"\1[hidden]", x_original_uri), "status": answer.status_code,
-        "user_agent": user_agent or None, "body": posted,
+        "method": x_original_method,
+        "path": SECRET_QUERY.sub(r"\1[hidden]", x_original_uri),
+        "status": answer.status_code,
+        "user_agent": user_agent or None,
+        "body": posted,
     })
     return answer

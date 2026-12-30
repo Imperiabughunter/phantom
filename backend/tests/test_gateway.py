@@ -13,6 +13,7 @@ import pytest_asyncio
 from app.decoys.web import Decoy
 from app.modules.nerve.provider import MockProvider
 from app.services import ghost
+from app.core.config import settings
 
 ATTACKER, VISITOR = "203.0.113.7", "198.51.100.9"
 
@@ -142,7 +143,7 @@ async def test_a_dead_decoy_is_a_502(gateway, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_flood_is_counted_but_not_kept(gateway, monkeypatch):
-    monkeypatch.setattr(ghost, "MAX_ACTIVITY", 3)
+    monkeypatch.setattr(settings, "DECOY_MAX_ACTIVITY", 3)
     await gateway.diverts(ATTACKER, "/.env")
     for _ in range(5):
         await gateway.decoy()

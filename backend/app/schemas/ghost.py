@@ -57,6 +57,7 @@ class DecoyEnvironmentResponse(BaseModel):
     ip_address: Optional[str]
     exposed_ports: list
     session_count: int
+    template_point_id: Optional[str] = None
     created_at: datetime
     terminated_at: Optional[datetime]
 
@@ -74,6 +75,43 @@ class DecoySessionResponse(BaseModel):
     ended_at: Optional[datetime]
     duration_seconds: Optional[int]
     activity_count: int
+    created_at: datetime
+    # Fork fields — populated when PHANTOM_DECOY_FORK is on and a fork was claimed.
+    fork_machine_id: Optional[str] = None
+    fork_id: Optional[str] = None
+    fork_evidence_id: Optional[str] = None
+    fork_capture_status: Optional[str] = None
+
+    model_config = {"from_attributes": True}
+
+    @classmethod
+    def from_session(cls, s: "DecoySession") -> "DecoySessionResponse":  # type: ignore[override]
+        meta = s.extra_metadata or {}
+        return cls(
+            id=s.id, organisation_id=s.organisation_id, environment_id=s.environment_id,
+            source_ip=s.source_ip, user_agent=s.user_agent, protocol=s.protocol,
+            status=s.status, ended_at=s.ended_at, duration_seconds=s.duration_seconds,
+            activity_count=s.activity_count, created_at=s.created_at,
+            fork_machine_id=meta.get("fork_machine_id"),
+            fork_id=meta.get("fork_id"),
+            # evidence_id and capture_status are populated from the fork record in routes
+        )
+
+
+class DecoyForkResponse(BaseModel):
+    id: str
+    organisation_id: str
+    environment_id: str
+    machine_id: str
+    template_point_id: str
+    evidence_point_id: Optional[str]
+    evidence_id: Optional[str]
+    session_id: Optional[str]
+    status: str
+    is_simulated: bool
+    capture_started_at: Optional[datetime]
+    capture_completed_at: Optional[datetime]
+    capture_error: Optional[str]
     created_at: datetime
 
     model_config = {"from_attributes": True}

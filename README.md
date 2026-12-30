@@ -84,14 +84,14 @@ and generate actionable intelligence — without exposing the production environ
 | `MODULE` | `CAPABILITY` |
 |---|---|
 | **◈ SENTINEL** | Real-time event ingestion, detection rule evaluation, risk scoring, incident creation |
-| **◎ GHOST** | Decoy environment provisioning, synthetic data generation, session collection, traffic routing |
-| **◇ GATEWAY** | Traffic routing decision engine — nginx `auth_request` and app-middleware patterns |
+| **◎ GHOST** | Decoy environment provisioning, per-attacker fork pool, synthetic data generation, session collection, traffic routing |
+| **◇ GATEWAY** | Traffic routing decision engine — nginx `auth_request` and app-middleware patterns; Redis divert cache for closed-circuit guarantee |
 | **⬡ PARALLEL** | Static and sandboxed file analysis with MITRE ATT&CK mapping and forensic evidence preservation |
 | **◆ DETECTIVE** | Adversary investigation workspace, callback infrastructure, beacon tracking, attribution |
 | **◉ TRACE** | IP, domain, and ASN enrichment from external threat intelligence providers |
 | **⬛ VAULT** | Evidence preservation with SHA-256 integrity verification and chain-of-custody records |
 | **◇ INTELLIGENCE** | AI-orchestrated threat report generation (OpenAI · Claude · OpenRouter · rule-based) |
-| **⬢ NERVE** | microVM infrastructure provider abstraction — Virtax and mock |
+| **⬢ NERVE** | microVM infrastructure provider abstraction — Virtax and mock; fork and point management |
 | **◩ RESPONSE** | Defensive recommendation generation, human approval workflow, action execution tracking |
 
 ---
@@ -484,6 +484,26 @@ AI_MODEL=openai/gpt-4o
 AI_BASE_URL=https://openrouter.ai/api/v1
 ```
 
+**Decoy fork mode (optional — requires Virtax on Linux/KVM):**
+
+```env
+# Enable per-attacker private VM copies for web_app and api_server decoys.
+PHANTOM_DECOY_FORK=true
+
+# Warm forks pre-provisioned per environment (default: 2).
+DECOY_FORK_POOL_SIZE=2
+
+# Hard cap on live fork machines per environment (default: 10).
+DECOY_FORK_MAX=10
+
+# Session idle window in minutes (default: 30).
+# Also controls the Redis divert-cache TTL and nginx stale-serve window.
+DECOY_SESSION_IDLE_MINUTES=30
+
+# Max activity records kept per session — older ones are counted but not stored (default: 1000).
+DECOY_MAX_ACTIVITY=1000
+```
+
 See [`.env.example`](.env.example) for all variables.
 
 ---
@@ -736,6 +756,12 @@ Full security model: [`docs/SECURITY.md`](docs/SECURITY.md)
                                  Jobs run inline in development.
   06  SSH decoy routing        — Requires Virtax cluster to expose a public TCP
                                  port for the Cowrie SSH environment.
+  07  Fork pool refill         — Filled synchronously during provisioning and
+                                 on first session arrival. No dedicated ARQ job yet.
+  08  Fork isolation (NAT)     — Clients behind the same NAT address are diverted
+                                 together. IP change looks new until re-scored.
+  09  Evidence point retention — Evidence points remain in Virtax until the Vault
+                                 record is manually deleted. No auto-cleanup yet.
 ```
 
 Full limitations record: [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md)

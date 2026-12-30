@@ -49,6 +49,9 @@ class DecoyEnvironment(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     exposed_ports: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
     session_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     provider_metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    # Point captured once from the shared template machine (source for all forks).
+    # Null when PHANTOM_DECOY_FORK is off or provisioning has not completed yet.
+    template_point_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     terminated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     termination_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
@@ -101,3 +104,45 @@ class RoutingPolicy(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     decoy_profile_id: Mapped[str] = mapped_column(String(36), nullable=False)
     action: Mapped[str] = mapped_column(String(50), default="route_to_decoy", nullable=False)
     priority: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+
+
+class DecoyFork(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """A single private fork of a decoy environment, assigned to one attacker session.
+
+    Lifecycle:
+      ready       — provisioned from the template point, waiting in the pool
+      claimed     — assigned to a session; session_id is set
+      captured    — evidence snapshot taken; evidence_id is set
+      capture_failed — capture was attempted but failed; machine kept for manual review
+      terminated  — machine removed
+
+    A fork is never the template machine. template_point_id always points to the
+    clean capture of the shared environment. Only forks with activity_count > 0
+    are captured before removal.
+    """
+    __tablename__ = "decoy_forks"
+
+    organisation_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    environment_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    # Provider machine id of this fork
+    machine_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Point this fork was created from (the template point, not an evidence point)
+    template_point_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Point captured at end-of-session as evidence (different from template_point_id)
+    evidence_point_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Vault evidence record id
+    evidence_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    # Session that owns this fork (null while in pool)
+    session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(50), default="ready", nullable=False, index=True)
+    # ready | claimed | captured | capture_failed | terminated
+    is_simulated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Capture timing, measured on the real cluster
+    capture_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    capture_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    capture_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        Index("ix_decoy_forks_env_status", "environment_id", "status"),
+        Index("ix_decoy_forks_org", "organisation_id"),
+    )

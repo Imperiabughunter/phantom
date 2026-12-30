@@ -118,6 +118,23 @@ class BaseProvider(ABC):
 
     @abstractmethod
     async def create_snapshot(self, machine_id: str, name: str) -> OperationResult:
+        """Capture the machine to a point.  Returns the point id as resource_id."""
+        ...
+
+    @abstractmethod
+    async def fork_machine(
+        self, point_id: str, name: str, service: Service | None = None,
+    ) -> OperationResult:
+        """Start a new machine from an existing point with a fresh isolated network.
+
+        Egress is always blocked on the fork — the caller must not override this.
+        Returns the new machine id as resource_id.
+        """
+        ...
+
+    @abstractmethod
+    async def delete_point(self, point_id: str) -> OperationResult:
+        """Delete a snapshot point.  Safe to call on a non-existent id."""
         ...
 
     # Network
@@ -232,9 +249,45 @@ class MockProvider(BaseProvider):
         return self._result("create_disk", disk_id)
 
     async def create_snapshot(self, machine_id, name):
+        # [SIMULATED] Captures the machine state to a point id.
         snap_id = f"mock-s-{uuid.uuid4().hex[:12]}"
-        self._snapshots[snap_id] = {"id": snap_id, "machine_id": machine_id, "name": name}
+        self._snapshots[snap_id] = {
+            "id": snap_id, "machine_id": machine_id, "name": name, "simulated": True,
+        }
         return self._result("create_snapshot", snap_id)
+
+    async def fork_machine(self, point_id, name, service=None):
+        # [SIMULATED] Creates a new machine from a point with its own isolated network.
+        # Egress is always blocked; no real VM is created.
+        if point_id not in self._snapshots:
+            result = OperationResult("fork_machine", None, "failed",
+                                     error=f"Point {point_id!r} not found (simulated)")
+            result.provider = self.name
+            result.simulated = True
+            return result
+        machine_id = f"mock-m-{uuid.uuid4().hex[:12]}"
+        net_id = f"mock-n-{uuid.uuid4().hex[:12]}"
+        self._networks[net_id] = {"id": net_id, "name": name, "isolated": True, "egress": False}
+        self._machines[machine_id] = {
+            "id": machine_id,
+            "name": name,
+            "from_point": point_id,
+            "status": "running",
+            "ip": f"10.61.{len(self._machines) % 255}.{(len(self._machines) * 7) % 254 + 1}",
+            "network_id": net_id,
+            "egress": False,       # closed circuit — always False for forks
+            "simulated": True,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        result = self._result("fork_machine", machine_id)
+        result.metadata["network_id"] = net_id
+        result.metadata["from_point"] = point_id
+        return result
+
+    async def delete_point(self, point_id):
+        # [SIMULATED] Deletes a snapshot point.  Safe when the point does not exist.
+        self._snapshots.pop(point_id, None)
+        return self._result("delete_point", point_id)
 
     async def create_network(self, name, isolated=True):
         net_id = f"mock-n-{uuid.uuid4().hex[:12]}"
@@ -511,6 +564,63 @@ class VirtaxProvider(BaseProvider):
                 raise RuntimeError(point.failed)
             return str(point.id), {}
         return await self._run("create_snapshot", work)
+
+    async def fork_machine(self, point_id: str, name: str, service: Service | None = None) -> OperationResult:
+        """Create a new machine from an existing Virtax point with a fresh isolated network.
+
+        The point is a captured machine state produced by create_snapshot / client.machine.capture.
+        Virtax restores the full disk state; the new machine gets its own network with egress=False.
+        The service is waited-on before the result is returned, identical to _create.
+        """
+        async def work(client):
+            # Retrieve the point to get its disk reference.
+            # client.machine.capture returns a Point whose .disk is the boot disk id.
+            # We create a new network for this fork so it is isolated from every other machine.
+            network = await client.network.create(name=name, labels=LABELS)
+            machine = None
+            try:
+                # FromPoint restores the captured disk state onto a new machine.
+                # egress=False is set explicitly — a restored machine does not inherit the
+                # original's network settings; we must declare it on the new NetDevice.
+                command: list[str] = list(service.command or ()) if service else []
+                machine = await client.machine.create(
+                    virtax.FromPoint(point=point_id),
+                    command=command[:1] or None,
+                    args=command[1:] or None,
+                    env=service.env if service else None,
+                    devices=[virtax.NetDevice(network=network.id, name="eth0", egress=False)],
+                    name=name,
+                    labels=LABELS,
+                )
+                machine = await client.machine.until(machine, "running")
+                described = self._describe(machine)
+                described["network_id"] = str(network.id)
+                described["from_point"] = point_id
+                if service:
+                    await self._answers(client, machine.id, service.port)
+                return str(machine.id), described
+            except BaseException:
+                try:
+                    async with asyncio.timeout(30):
+                        if machine:
+                            await self._remove(client, machine.id)
+                        else:
+                            await client.network.remove(network)
+                except Exception:
+                    logger.exception("Fork cleanup failed; remove what is named %s by hand", name)
+                raise
+
+        return await self._run("fork_machine", work, timeout=120)
+
+    async def delete_point(self, point_id: str) -> OperationResult:
+        """Delete a Virtax point (snapshot).  Safe to call when the point no longer exists."""
+        async def work(client):
+            try:
+                await client.point.remove(point_id)
+            except virtax.Missing:
+                pass  # already gone — not an error
+            return point_id, {}
+        return await self._run("delete_point", work, point_id, timeout=30)
 
     async def create_network(self, name, isolated=True):
         """Virtax networks never reach each other; what leaves the cluster is set per machine."""

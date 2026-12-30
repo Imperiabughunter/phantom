@@ -1,6 +1,7 @@
 """GHOST service: decoy environment lifecycle, session management, routing."""
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import logging
@@ -11,9 +12,10 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import audit
+from app.core.config import settings
 from app.core.exceptions import InfrastructureError, NotFoundError
 from app.models.ghost import (
-    DecoyEnvironment, DecoyProfile, DecoySession, RoutingPolicy, SessionActivity,
+    DecoyEnvironment, DecoyFork, DecoyProfile, DecoySession, RoutingPolicy, SessionActivity,
 )
 from app.decoys import SERVICES, SSH_LOG
 from app.models.mixins import utcnow
@@ -24,21 +26,33 @@ from app.schemas.ghost import (
 
 logger = logging.getLogger("phantom.ghost")
 
-# An address stays in the decoy until it has been quiet for this long.
-# ponytail: by address, so everyone behind one NAT goes along; set a cookie at the gateway if that hurts.
-SESSION_IDLE = timedelta(minutes=30)
-MAX_ACTIVITY = 1000
+# Environment types eligible for fork mode (SSH is left unchanged).
+_FORK_ELIGIBLE = {"web_app", "api_server"}
+
+
+def _session_idle() -> timedelta:
+    """Session idle window, read from DECOY_SESSION_IDLE_MINUTES in .env each call.
+
+    Call this function everywhere the idle window is needed.  Do not cache the result
+    so that changes to .env (or monkeypatching in tests) take effect immediately.
+    """
+    return timedelta(minutes=settings.DECOY_SESSION_IDLE_MINUTES)
 
 
 def apply_machine(env: DecoyEnvironment, profile: DecoyProfile, machine: dict[str, Any]) -> None:
-    """Writes on the environment where its new machine is reached."""
+    """Write the new machine's reachability onto the environment.
+
+    Merges into provider_metadata instead of replacing it, so any keys already
+    written (e.g. template_point_id, fork pool state) are preserved.
+    """
     service = SERVICES.get(profile.environment_type)
     env.ip_address = machine.get("ip")
     env.exposed_ports = profile.exposed_services if not service else [
         {"port": service.port, "protocol": service.protocol,
          **({"address": machine["address"]} if machine.get("address") else {})}
     ]
-    env.provider_metadata = {"since": utcnow().isoformat()}
+    # Merge — never replace — so other keys are preserved.
+    env.provider_metadata = {**(env.provider_metadata or {}), "since": utcnow().isoformat()}
 
 
 # ── Profiles ───────────────────────────────────────────────────────────────────
@@ -132,6 +146,348 @@ async def list_environments(
     return list(result.scalars().all()), total
 
 
+# ── Fork pool ──────────────────────────────────────────────────────────────────
+
+def _fork_enabled(profile: DecoyProfile) -> bool:
+    """True when forking is active for this profile type."""
+    return bool(settings.PHANTOM_DECOY_FORK) and profile.environment_type in _FORK_ELIGIBLE
+
+
+async def _live_fork_count(db: AsyncSession, env_id: str) -> int:
+    """Count of forks that are not yet terminated."""
+    return (await db.execute(
+        select(func.count()).select_from(DecoyFork).where(
+            DecoyFork.environment_id == env_id,
+            DecoyFork.status.notin_(["terminated"]),
+        )
+    )).scalar_one()
+
+
+async def _provision_fork(
+    db: AsyncSession, env: DecoyEnvironment, profile: DecoyProfile,
+) -> DecoyFork | None:
+    """Create one fork machine from the template point and register it in the pool.
+
+    Returns the new DecoyFork on success, None on any failure.  Failures are logged
+    but never raised — the caller falls back to the shared environment.
+    """
+    if not env.template_point_id:
+        logger.warning("Fork requested for env %s but no template_point_id set", env.id)
+        return None
+
+    total = await _live_fork_count(db, env.id)
+    if total >= settings.DECOY_FORK_MAX:
+        logger.debug("Fork cap %d reached for env %s", settings.DECOY_FORK_MAX, env.id)
+        return None
+
+    from app.modules.nerve.provider import get_provider
+    provider = get_provider()
+    service = SERVICES.get(profile.environment_type)
+    name = f"fork-{env.id[:8]}-{total}"
+
+    result = await provider.fork_machine(env.template_point_id, name, service)
+    if result.status != "completed" or not result.resource_id:
+        logger.warning("Fork machine creation failed for env %s: %s", env.id, result.error)
+        return None
+
+    fork = DecoyFork(
+        organisation_id=env.organisation_id,
+        environment_id=env.id,
+        machine_id=result.resource_id,
+        template_point_id=env.template_point_id,
+        status="ready",
+        is_simulated=provider.is_simulated,
+    )
+    db.add(fork)
+    await db.flush()
+    logger.debug("Fork %s created for env %s (machine %s)", fork.id, env.id, fork.machine_id)
+    return fork
+
+
+async def fill_fork_pool(
+    db: AsyncSession, env: DecoyEnvironment, profile: DecoyProfile,
+) -> int:
+    """Ensure the pool has at least DECOY_FORK_POOL_SIZE ready forks.
+
+    Returns the number of forks actually created in this call.
+    """
+    if not _fork_enabled(profile):
+        return 0
+
+    ready = (await db.execute(
+        select(func.count()).select_from(DecoyFork).where(
+            DecoyFork.environment_id == env.id,
+            DecoyFork.status == "ready",
+        )
+    )).scalar_one()
+
+    created = 0
+    while ready + created < settings.DECOY_FORK_POOL_SIZE:
+        fork = await _provision_fork(db, env, profile)
+        if fork is None:
+            break
+        created += 1
+    return created
+
+
+async def claim_fork(
+    db: AsyncSession, env: DecoyEnvironment, session: DecoySession,
+) -> DecoyFork | None:
+    """Atomically assign a ready pool fork to this session.
+
+    Uses a SELECT … FOR UPDATE SKIP LOCKED so two concurrent requests cannot
+    claim the same fork.  Returns None if the pool is empty — caller uses the
+    shared environment instead.
+    """
+    result = await db.execute(
+        select(DecoyFork)
+        .where(
+            DecoyFork.environment_id == env.id,
+            DecoyFork.status == "ready",
+        )
+        .order_by(DecoyFork.created_at.asc())
+        .limit(1)
+        .with_for_update(skip_locked=True)
+    )
+    fork = result.scalar_one_or_none()
+    if fork is None:
+        return None
+
+    fork.status = "claimed"
+    fork.session_id = session.id
+    await db.flush()
+    # Associate the session with its fork machine.
+    session.extra_metadata = {
+        **session.extra_metadata,
+        "fork_machine_id": fork.machine_id,
+        "fork_id": fork.id,
+    }
+    await db.flush()
+    logger.debug("Fork %s claimed by session %s", fork.id, session.id)
+    return fork
+
+
+async def _capture_fork(
+    db: AsyncSession, fork: DecoyFork, session: DecoySession,
+    env: DecoyEnvironment,
+) -> bool:
+    """Capture the fork to a Virtax point and store a Vault evidence record.
+
+    Returns True on success, False on failure.  On failure the fork is marked
+    capture_failed and kept within the cap for manual review; a failed capture
+    is never reported as successful.
+
+    The Vault record's file content is a JSON manifest.  Its SHA-256 hash
+    proves the manifest and the session activity log are unchanged.  It does
+    NOT hash the point's memory or disk — that is Virtax's responsibility.
+    """
+    from app.modules.nerve.provider import get_provider
+    from app.services.vault import store_evidence
+    from app.schemas.vault import EvidenceCreate
+
+    provider = get_provider()
+    now = utcnow()
+    fork.capture_started_at = now
+    await db.flush()
+
+    # Build the activity log digest used in the manifest.
+    activities = (await db.execute(
+        select(SessionActivity).where(
+            SessionActivity.session_id == session.id
+        ).order_by(SessionActivity.timestamp.asc())
+    )).scalars().all()
+    log_lines = [
+        json.dumps({"type": a.activity_type, "ts": a.timestamp.isoformat(),
+                    "details": a.details}, sort_keys=True)
+        for a in activities
+    ]
+    activity_log_text = "\n".join(log_lines)
+    activity_sha256 = hashlib.sha256(activity_log_text.encode()).hexdigest()
+
+    point_name = f"evidence-{session.id[:8]}-{now.strftime('%Y%m%dT%H%M%S')}"
+    result = await provider.create_snapshot(fork.machine_id, point_name)
+
+    if result.status != "completed" or not result.resource_id:
+        fork.status = "capture_failed"
+        fork.capture_error = result.error or "create_snapshot returned no resource_id"
+        fork.capture_completed_at = utcnow()
+        await db.flush()
+        logger.warning("Capture failed for fork %s / session %s: %s",
+                       fork.id, session.id, fork.capture_error)
+        return False
+
+    evidence_point_id = result.resource_id
+    fork.evidence_point_id = evidence_point_id
+
+    # Build the manifest that becomes the Vault file content.
+    manifest = {
+        "schema": "phantom-decoy-capture-v1",
+        "point_id": evidence_point_id,
+        "template_point_id": fork.template_point_id,
+        "fork_machine_id": fork.machine_id,
+        "session_id": session.id,
+        "environment_id": env.id,
+        "organisation_id": env.organisation_id,
+        "source_ip": session.source_ip,
+        "captured_at_utc": now.isoformat(),
+        "activity_count": session.activity_count,
+        "activity_log_sha256": activity_sha256,
+        "is_simulated": provider.is_simulated,
+        "note": (
+            "The SHA-256 stored in Vault hashes this manifest and the activity log above. "
+            "It proves the manifest and log are unchanged. It does not hash the point's "
+            "memory or disk — that integrity is Virtax's responsibility."
+        ),
+    }
+    # Attach known investigation / incident ids if available.
+    if session.investigation_id:
+        manifest["investigation_id"] = session.investigation_id
+
+    manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode()
+
+    investigation_id: str | None = session.investigation_id
+    incident_id: str | None = env.incident_id
+
+    ev = await store_evidence(
+        db,
+        org_id=env.organisation_id,
+        data=EvidenceCreate(
+            evidence_type="custom",
+            title=f"Decoy fork capture — session {session.id[:8]} / {session.source_ip}",
+            description=(
+                f"Virtax point {evidence_point_id} captured from fork machine "
+                f"{fork.machine_id} at end of session {session.id}."
+            ),
+            source="phantom-ghost-fork",
+            collection_method="automatic",
+            investigation_id=investigation_id,
+            incident_id=incident_id,
+            metadata={
+                "point_id": evidence_point_id,
+                "fork_id": fork.id,
+                "session_id": session.id,
+                "environment_id": env.id,
+            },
+            tags=["decoy-capture", "fork", env.organisation_id],
+        ),
+        actor_id="system",
+        actor_type="system",
+        file_content=manifest_bytes,
+    )
+
+    fork.evidence_id = ev.id
+    fork.status = "captured"
+    fork.capture_completed_at = utcnow()
+    await db.flush()
+
+    capture_ms = (fork.capture_completed_at - fork.capture_started_at).total_seconds() * 1000
+    logger.info(
+        "Fork %s captured: point=%s evidence=%s session=%s capture_ms=%.0f",
+        fork.id, evidence_point_id, ev.id, session.id, capture_ms,
+    )
+
+    # Publish real-time update.
+    from app.core.events import publish
+    await publish(env.organisation_id, "decoy.fork_captured", {
+        "fork_id": fork.id,
+        "session_id": session.id,
+        "evidence_id": ev.id,
+        "environment_id": env.id,
+        "capture_ms": round(capture_ms),
+    })
+    return True
+
+
+async def _terminate_fork(
+    db: AsyncSession, fork: DecoyFork,
+) -> None:
+    """Remove the fork machine from the provider, then mark it terminated.
+
+    capture_failed forks are removed here too — they were kept for manual
+    review only until the environment itself is shut down.
+    """
+    if fork.status == "terminated":
+        return
+    from app.modules.nerve.provider import get_provider
+    provider = get_provider()
+    result = await provider.terminate_machine(fork.machine_id)
+    if result.status != "completed":
+        logger.warning("Could not terminate fork machine %s: %s",
+                       fork.machine_id, result.error)
+    fork.status = "terminated"
+    await db.flush()
+
+
+async def capture_session(
+    db: AsyncSession, org_id: str, session_id: str,
+    actor_id: str,
+) -> dict[str, Any]:
+    """Public entry point for POST /ghost/sessions/{session_id}/capture.
+
+    Finds the fork claimed by this session, captures it, returns a summary.
+    Returns an error dict (not an exception) when no fork is attached or
+    capture has already been done.
+    """
+    session = await get_session(db, org_id, session_id)
+    fork_id = session.extra_metadata.get("fork_id")
+    if not fork_id:
+        return {"captured": False, "reason": "Session has no attached fork (flag off or pool was empty)."}
+
+    result = await db.execute(
+        select(DecoyFork).where(
+            DecoyFork.id == fork_id,
+            DecoyFork.organisation_id == org_id,
+        )
+    )
+    fork = result.scalar_one_or_none()
+    if not fork:
+        return {"captured": False, "reason": "Fork record not found."}
+    if fork.status == "captured":
+        return {"captured": True, "already_done": True, "evidence_id": fork.evidence_id}
+    if fork.status == "terminated":
+        return {"captured": False, "reason": "Fork has already been terminated."}
+    if fork.status == "capture_failed":
+        return {"captured": False, "reason": "Previous capture attempt failed.", "error": fork.capture_error}
+
+    env = (await db.execute(
+        select(DecoyEnvironment).where(DecoyEnvironment.id == fork.environment_id)
+    )).scalar_one_or_none()
+    if not env:
+        return {"captured": False, "reason": "Environment not found."}
+
+    ok = await _capture_fork(db, fork, session, env)
+    await audit(db, "ghost.fork_captured_on_demand", actor_type="user", actor_id=actor_id,
+                organisation_id=org_id, target_type="decoy_fork", target_id=fork.id,
+                context={"session_id": session_id, "success": ok})
+    if ok:
+        return {"captured": True, "evidence_id": fork.evidence_id,
+                "point_id": fork.evidence_point_id}
+    return {"captured": False, "reason": "Capture failed.", "error": fork.capture_error}
+
+
+async def _close_session_fork(
+    db: AsyncSession, session: DecoySession, env: DecoyEnvironment,
+) -> None:
+    """Before removing a fork, capture it if it has activity, then terminate."""
+    fork_id = session.extra_metadata.get("fork_id")
+    if not fork_id:
+        return
+    result = await db.execute(
+        select(DecoyFork).where(DecoyFork.id == fork_id)
+    )
+    fork = result.scalar_one_or_none()
+    if not fork or fork.status in ("terminated", "captured"):
+        return
+
+    # Only capture forks that the attacker actually used.
+    if session.activity_count > 0 and fork.status not in ("capture_failed",):
+        await _capture_fork(db, fork, session, env)
+
+    # Terminate unless it failed capture (keep for manual review within cap).
+    if fork.status not in ("capture_failed",):
+        await _terminate_fork(db, fork)
+
+
 async def _close(db: AsyncSession, env: DecoyEnvironment) -> None:
     """Saves what is still in a decoy that is about to go, and ends its sessions."""
     if env.status == "running" and is_ssh(env):
@@ -139,7 +495,73 @@ async def _close(db: AsyncSession, env: DecoyEnvironment) -> None:
             await collect_ssh(db, env)
         except InfrastructureError as exc:
             logger.warning("The last of the SSH log of decoy %s is lost: %s", env.id, exc)
+
+    # Capture and terminate all forks that belong to active sessions.
+    if settings.PHANTOM_DECOY_FORK:
+        active_sessions = (await db.execute(
+            select(DecoySession).where(
+                DecoySession.environment_id == env.id,
+                DecoySession.status == "active",
+            )
+        )).scalars().all()
+        for session in active_sessions:
+            try:
+                await _close_session_fork(db, session, env)
+            except Exception as exc:
+                logger.exception("Error closing fork for session %s: %s", session.id, exc)
+
+        # Terminate any remaining ready/claimed forks (pool cleanup).
+        # capture_failed forks are also terminated here — the machine is removed
+        # but the evidence record (if any) is kept for manual review.
+        remaining = (await db.execute(
+            select(DecoyFork).where(
+                DecoyFork.environment_id == env.id,
+                DecoyFork.status.notin_(["terminated"]),
+            )
+        )).scalars().all()
+        for fork in remaining:
+            await _terminate_fork(db, fork)
+
     await end_sessions(db, env.id)
+
+
+async def _cleanup_template_point(
+    db: AsyncSession, env: DecoyEnvironment,
+) -> None:
+    """Delete the template point only if no evidence records still reference it.
+
+    Evidence points (fork.evidence_point_id) are NEVER deleted here — they must
+    remain in Virtax as long as the Vault evidence record exists.
+    """
+    if not env.template_point_id:
+        return
+
+    # Check whether any fork's evidence_point_id differs from the template point.
+    # (They always differ — template_point_id is the clean copy, evidence_point_id
+    # is per-session.  But be defensive.)
+    live_evidence = (await db.execute(
+        select(func.count()).select_from(DecoyFork).where(
+            DecoyFork.environment_id == env.id,
+            DecoyFork.evidence_point_id == env.template_point_id,
+            DecoyFork.status == "captured",
+        )
+    )).scalar_one()
+
+    if live_evidence > 0:
+        logger.info(
+            "Template point %s not deleted: referenced by %d evidence record(s)",
+            env.template_point_id, live_evidence,
+        )
+        return
+
+    from app.modules.nerve.provider import get_provider
+    provider = get_provider()
+    result = await provider.delete_point(env.template_point_id)
+    if result.status == "completed":
+        logger.debug("Template point %s deleted for env %s", env.template_point_id, env.id)
+    else:
+        logger.warning("Could not delete template point %s: %s",
+                       env.template_point_id, result.error)
 
 
 async def reset_environment(
@@ -149,6 +571,12 @@ async def reset_environment(
     env = await get_environment(db, org_id, env_id)
     profile = await get_profile(db, org_id, env.profile_id)
     await _close(db, env)
+
+    # Delete template point (evidence points are never deleted here).
+    if settings.PHANTOM_DECOY_FORK:
+        await _cleanup_template_point(db, env)
+        env.template_point_id = None
+
     env.status = "resetting"
     env.session_count = 0
     await db.flush()
@@ -170,7 +598,7 @@ async def reset_environment(
             )
         else:
             env.status = "failed"
-            env.provider_metadata = {"error": result.error}
+            env.provider_metadata = {**(env.provider_metadata or {}), "error": result.error}
     await db.flush()
 
     await audit(db, "ghost.environment_reset", actor_type="user", actor_id=actor_id,
@@ -185,6 +613,9 @@ async def terminate_environment(
 ) -> DecoyEnvironment:
     env = await get_environment(db, org_id, env_id)
     await _close(db, env)
+
+    if settings.PHANTOM_DECOY_FORK:
+        await _cleanup_template_point(db, env)
 
     from app.modules.nerve.provider import get_provider
     provider = get_provider()
@@ -228,7 +659,7 @@ async def active_session(
     ).where(
         DecoySession.organisation_id == org_id, DecoySession.source_ip == source_ip,
         DecoySession.protocol == protocol, DecoySession.status == "active",
-        DecoySession.updated_at >= utcnow() - SESSION_IDLE,
+        DecoySession.updated_at >= utcnow() - _session_idle(),
         DecoyEnvironment.status == "running",
     ).order_by(DecoySession.created_at.desc())
     if env_id:
@@ -243,10 +674,16 @@ async def open_session(
     db: AsyncSession, env: DecoyEnvironment, source_ip: str, protocol: str,
     user_agent: str | None = None, app_id: str | None = None,
 ) -> DecoySession:
-    """The address's running session in this decoy, or a new one."""
+    """The address's running session in this decoy, or a new one.
+
+    When PHANTOM_DECOY_FORK is on and the environment type is eligible, a fork
+    is claimed from the pool for new sessions.  If the pool is empty the session
+    still opens but uses the shared environment (graceful degradation).
+    """
     found = await active_session(db, env.organisation_id, source_ip, protocol, env.id, app_id)
     if found:
         return found[0]
+
     session = DecoySession(
         organisation_id=env.organisation_id, environment_id=env.id, source_ip=source_ip,
         user_agent=_text(user_agent, 500), protocol=protocol,
@@ -255,9 +692,20 @@ async def open_session(
     db.add(session)
     env.session_count += 1
     await db.flush()
+
+    # Fork claim — only for HTTP sessions on eligible types when flag is on.
+    if (settings.PHANTOM_DECOY_FORK and protocol == "http"):
+        try:
+            profile = await db.get(DecoyProfile, env.profile_id)
+            if profile and _fork_enabled(profile):
+                await claim_fork(db, env, session)
+        except Exception as exc:
+            logger.warning("Fork claim failed for session %s, falling back: %s", session.id, exc)
+
     from app.core.events import publish
     await publish(env.organisation_id, "decoy.session_started", {
-        "session_id": session.id, "environment_id": env.id, "source_ip": source_ip, "protocol": protocol,
+        "session_id": session.id, "environment_id": env.id, "source_ip": source_ip,
+        "protocol": protocol, "has_fork": bool(session.extra_metadata.get("fork_id")),
     })
     return session
 
@@ -266,16 +714,17 @@ async def record_activity(
     db: AsyncSession, session: DecoySession, activity_type: str, details: dict[str, Any],
     timestamp: datetime | None = None,
 ) -> None:
-    """Counts every action, and keeps the first MAX_ACTIVITY so that a flood does not fill the disk."""
+    """Counts every action, keeping the first DECOY_MAX_ACTIVITY so a flood does not fill the disk."""
     count = (await db.execute(
         update(DecoySession).where(DecoySession.id == session.id)
         .values(activity_count=DecoySession.activity_count + 1, updated_at=utcnow())
         .returning(DecoySession.activity_count)
         .execution_options(synchronize_session=False)
     )).scalar_one()
-    if count <= MAX_ACTIVITY:
+    if count <= settings.DECOY_MAX_ACTIVITY:
         db.add(SessionActivity(
-            session_id=session.id, organisation_id=session.organisation_id, activity_type=activity_type,
+            session_id=session.id, organisation_id=session.organisation_id,
+            activity_type=activity_type,
             details={key: _text(value) for key, value in details.items() if value is not None},
             timestamp=timestamp or utcnow(),
         ))
@@ -286,7 +735,7 @@ async def end_sessions(db: AsyncSession, env_id: str | None = None) -> int:
     """Ends every session in a decoy, or without one those that went quiet."""
     q = select(DecoySession).where(DecoySession.status == "active")
     q = q.where(DecoySession.environment_id == env_id) if env_id else \
-        q.where(DecoySession.updated_at < utcnow() - SESSION_IDLE)
+        q.where(DecoySession.updated_at < utcnow() - _session_idle())
     sessions = (await db.execute(q.execution_options(populate_existing=True))).scalars().all()
     for session in sessions:
         session.status, session.ended_at = "ended", session.updated_at
@@ -305,7 +754,7 @@ SSH_EVENTS = {
 
 
 async def collect_ssh(db: AsyncSession, env: DecoyEnvironment) -> int:
-    """Takes over what an SSH decoy logged since the last time. The log comes out of the decoy: trust none of it."""
+    """Takes over what an SSH decoy logged since the last time."""
     from app.modules.nerve.provider import MAX_ANSWER, get_provider
     state = dict(env.provider_metadata or {})
     offset = state.get("ssh_log_offset", 0)
@@ -334,11 +783,21 @@ async def collect_ssh(db: AsyncSession, env: DecoyEnvironment) -> int:
 
 
 def is_ssh(env: DecoyEnvironment) -> bool:
-    return any(p.get("protocol") == "ssh" for p in env.exposed_ports or []) and "since" in (env.provider_metadata or {})
+    return any(p.get("protocol") == "ssh" for p in env.exposed_ports or []) \
+           and "since" in (env.provider_metadata or {})
 
 
 def http_port(env: DecoyEnvironment) -> int | None:
-    return next((p["port"] for p in env.exposed_ports or [] if p.get("protocol") == "http" and "port" in p), None)
+    return next(
+        (p["port"] for p in env.exposed_ports or []
+         if p.get("protocol") == "http" and "port" in p),
+        None,
+    )
+
+
+def fork_machine_id(session: DecoySession) -> str | None:
+    """The provider machine id of this session's private fork, or None."""
+    return session.extra_metadata.get("fork_machine_id")
 
 
 async def list_sessions(
@@ -429,4 +888,4 @@ def _in_ranges(source_ip: str | None, ranges: list[str] | None) -> bool:
         address = ipaddress.ip_address(source_ip or "")
         return any(address in ipaddress.ip_network(one, strict=False) for one in ranges)
     except ValueError:
-        return False  # a rule that cannot be read diverts nobody
+        return False

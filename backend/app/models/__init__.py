@@ -5,7 +5,7 @@ from app.models.core import (
 )
 from app.models.sentinel import DetectionRule, SecurityEvent, Incident
 from app.models.ghost import (
-    DecoyProfile, DecoyEnvironment, DecoySession, SessionActivity, RoutingPolicy,
+    DecoyProfile, DecoyEnvironment, DecoySession, SessionActivity, RoutingPolicy, DecoyFork,
 )
 from app.models.parallel import SubmittedFile, AnalysisJob, AnalysisReport
 from app.models.detective import (
@@ -22,7 +22,7 @@ __all__ = [
     "Organisation", "User", "OrganisationMembership", "Application", "APIKey",
     "AuditLog", "BackgroundJob",
     "DetectionRule", "SecurityEvent", "Incident",
-    "DecoyProfile", "DecoyEnvironment", "DecoySession", "SessionActivity", "RoutingPolicy",
+    "DecoyProfile", "DecoyEnvironment", "DecoySession", "SessionActivity", "RoutingPolicy", "DecoyFork",
     "SubmittedFile", "AnalysisJob", "AnalysisReport",
     "Investigation", "InvestigationFinding", "InvestigationRelationship",
     "CallbackClient", "CallbackEvent",

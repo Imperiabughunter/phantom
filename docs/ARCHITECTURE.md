@@ -34,7 +34,7 @@ The operational loop is: **Detect → Deceive → Observe → Attribute → Resp
 ```
 PHANTOM CORE        — Org, user, app, API key, RBAC, audit
 SENTINEL            — Event ingestion, detection rules, risk scoring, incidents
-GHOST               — Decoy profiles, environment lifecycle, session collection, routing
+GHOST               — Decoy profiles, environment lifecycle, fork pool, session collection, routing
 GATEWAY             — Traffic routing decision engine (nginx + app-middleware patterns)
 PARALLEL            — File analysis: static analysis, job lifecycle, MITRE mapping
 CYBER DETECTIVE     — Investigations, callbacks, beacons, network correlation, attribution
@@ -111,7 +111,7 @@ phantom/
 │   │   │   ├── detective.py          Investigation, Finding, Relationship, CallbackClient,
 │   │   │   │                         CallbackEvent, BeaconClient, BeaconHit
 │   │   │   ├── ghost.py              DecoyProfile, DecoyEnvironment, DecoySession,
-│   │   │   │                         SessionActivity, RoutingPolicy
+│   │   │   │                         SessionActivity, RoutingPolicy, DecoyFork
 │   │   │   ├── intelligence.py       AIReport
 │   │   │   ├── mixins.py             UUIDPrimaryKeyMixin, TimestampMixin, utcnow
 │   │   │   ├── nerve.py              InfrastructureResource, InfrastructureOperation
@@ -128,7 +128,7 @@ phantom/
 │   │   │   ├── common.py             Shared pagination and envelope types
 │   │   │   ├── core.py               Auth, org, app, API key schemas
 │   │   │   ├── detective.py          Investigation, finding, callback, beacon schemas
-│   │   │   ├── ghost.py              Decoy profile, environment, session, policy schemas
+│   │   │   ├── ghost.py              Decoy profile, environment, session, fork, policy schemas
 │   │   │   ├── intelligence.py       Report request/response schemas
 │   │   │   ├── nerve.py              Infrastructure resource/operation schemas
 │   │   │   ├── parallel.py           File, job, report schemas
@@ -156,11 +156,13 @@ phantom/
 │   │   └── versions/
 │   │       ├── 0001_initial.py       Core schema
 │   │       ├── 0002_rename_metadata_columns.py
-│   │       └── 0003_add_beacon_tables.py
+│   │       ├── 0003_add_beacon_tables.py
+│   │       └── 0004_add_decoy_forks.py  DecoyFork table + template_point_id column
 │   ├── tests/
 │   │   ├── conftest.py               Shared fixtures (in-memory SQLite, test client)
 │   │   ├── test_core.py              Auth, org, app, API key tests
 │   │   ├── test_detective.py         Investigation, callback, beacon tests
+│   │   ├── test_fork.py              DecoyFork feature tests (mock, flag-on and flag-off)
 │   │   ├── test_gateway.py           Gateway probe and routing tests
 │   │   ├── test_ghost.py             Decoy profile, environment, session tests
 │   │   ├── test_integration.py       End-to-end integration tests (requires Postgres)
@@ -313,29 +315,38 @@ intelligence pipeline.
 Incoming request
         │
         ▼
-  ┌─────────────────────────────────────────┐
-  │  nginx  (gateway/default.conf.template) │
-  │                                         │
-  │  1. auth_request → GET /gateway/check   │  ◀── PHANTOM scores by source IP
-  │     204 → production                    │       and active routing policies
-  │     403 → @decoy                        │
-  │                                         │
-  │  2. @decoy → POST /gateway/decoy        │  ◀── PHANTOM proxies to live decoy VM,
-  │     Decoy's response returned verbatim  │       records session activity,
-  │     Secrets (passwords) stripped before │       strips sensitive fields from logs
-  │     logging                             │
-  └─────────────────────────────────────────┘
+  ┌─────────────────────────────────────────────────────────┐
+  │  nginx  (gateway/default.conf.template)                 │
+  │                                                         │
+  │  1. auth_request → GET /gateway/check (2 s timeout)     │
+  │     204  → production                                   │
+  │     403  → @decoy  (cached DECOY_SESSION_IDLE_MINUTES)  │
+  │     401  → production (bad key — unknown visitor)       │
+  │     500/timeout → @check_stale                          │
+  │       cached 403 → decoy  (attacker stays out)          │
+  │       no cache entry → production (unknown visitor)     │
+  │                                                         │
+  │  2. @decoy → POST /gateway/decoy                        │
+  │     PHANTOM proxies to live decoy VM (or fork machine)  │
+  │     Records session activity; strips passwords from logs│
+  └─────────────────────────────────────────────────────────┘
 ```
+
+**Closed-circuit guarantee (Rule 4):** A previously-diverted attacker stays out of
+production even when PHANTOM is unreachable, via two layers:
+
+1. nginx caches the 403 decision keyed on `(source_ip, application_id)` and serves it
+   stale for `DECOY_SESSION_IDLE_MINUTES` when PHANTOM errors. Unknown visitors fall
+   through to production — only addresses with a cached 403 are held back.
+2. `/check` writes `divert:{org_id}:{app_id}:{source_ip}` to Redis (TTL =
+   `DECOY_SESSION_IDLE_MINUTES × 60`) after committing the session. When PHANTOM is
+   up but the DB is momentarily slow, the Redis fast path answers 403 without a DB query.
 
 nginx config receives four environment variables:
 - `PRODUCTION_URL` — the backend being protected
 - `PHANTOM_URL` — PHANTOM backend base URL
 - `PHANTOM_API_KEY` — scoped API key
 - `PHANTOM_APPLICATION_ID` — registered application ID
-
-If PHANTOM is unavailable or returns an error, all traffic falls through to production
-(fail-open). The decoy is never exposed to the user — they receive the decoy's HTTP
-response as if it came from the real application.
 
 An SSH gateway variant (`gateway/ssh.conf.stream-template`) uses nginx `stream {}` to
 route TCP connections to SSH decoy environments running Cowrie.
@@ -409,6 +420,85 @@ to activate a beacon client.
 
 ---
 
+## Decoy Fork System (PHANTOM_DECOY_FORK)
+
+When `PHANTOM_DECOY_FORK=true`, each new attacker diverted to a `web_app` or `api_server`
+decoy receives a **private copy** of the environment instead of sharing the template machine.
+SSH decoys are unaffected.
+
+### How it works
+
+```
+Environment provisioned
+        │
+        ▼
+create_snapshot(template_machine) → template_point_id stored on DecoyEnvironment
+        │
+        ▼
+fill_fork_pool() — pre-fork DECOY_FORK_POOL_SIZE machines from the point (async, best-effort)
+        │
+New attacker arrives → /check → open_session()
+        │
+        ▼
+claim_fork() — SELECT … FOR UPDATE SKIP LOCKED — atomic; two sessions never share one fork
+        │
+        ├─ Fork available → session routed to its private machine via /decoy
+        └─ Pool empty     → session uses the shared environment (graceful degradation)
+        │
+Session ends / environment terminated
+        │
+        ▼
+_capture_fork() — create_snapshot(fork_machine) → evidence_point_id
+                  Build JSON manifest (point id, session id, source IP, activity SHA-256)
+                  vault.store_evidence() → Vault record with SHA-256 of manifest
+        │
+        ▼
+_terminate_fork() — terminate fork machine + network
+        │
+_cleanup_template_point() — delete template point only when no evidence record references it
+                             Evidence points are NEVER deleted by PHANTOM
+```
+
+### Closed circuit
+
+Every fork machine is created with `egress=False` on its `NetDevice`. This is set
+explicitly on `fork_machine()` — a machine restored from a point does not inherit the
+original's network settings.
+
+### Vault evidence
+
+The Vault record's file content is a JSON manifest with schema
+`phantom-decoy-capture-v1`. Its SHA-256 proves the manifest and activity log are
+unchanged. It does not hash the point's memory or disk — that is Virtax's responsibility.
+
+Evidence points are retained in Virtax until the Vault record is explicitly deleted. The
+template point is deleted when the environment is reset or terminated, provided no evidence
+record references it.
+
+### Configuration (all from `.env`)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PHANTOM_DECOY_FORK` | `false` | Master switch — off leaves all existing behaviour unchanged |
+| `DECOY_FORK_POOL_SIZE` | `2` | Warm forks pre-provisioned per environment |
+| `DECOY_FORK_MAX` | `10` | Hard cap on live forks per environment |
+| `DECOY_SESSION_IDLE_MINUTES` | `30` | Session idle window; also the Redis divert-cache TTL |
+| `DECOY_MAX_ACTIVITY` | `1000` | Activity records kept per session |
+
+### New API endpoints
+
+| Endpoint | Description |
+|---|---|
+| `GET /ghost/environments/{id}/forks` | List all fork records for an environment |
+| `POST /ghost/sessions/{id}/capture` | Capture the fork attached to a session on demand |
+
+### New database objects (migration 0004)
+
+- `decoy_environments.template_point_id` — Virtax point id captured once after provisioning
+- `decoy_forks` table — per-fork lifecycle, capture timing, evidence linkage
+
+---
+
 ## WebSocket Real-Time Updates
 
 `/ws/updates` maintains per-organisation connection registries via `websocket_manager.py`.
@@ -463,7 +553,10 @@ Cross-organisation data access is structurally impossible through the applicatio
 | 2 | Dynamic file analysis | Requires a live Virtax sandbox. Static analysis works on all platforms. |
 | 3 | AI reports | Falls back to rule-based analysis when no `AI_API_KEY` is set. Output is labelled. |
 | 4 | ARQ workers | Must be started separately for production (`arq app.workers.ghost_worker.WorkerSettings`). Jobs run inline in development. |
-| 5 | SSH decoy | Requires the Virtax cluster to expose a public TCP port for Cowrie. |
+| 5 | SSH decoy | Requires the Virtax cluster to expose a public TCP port for Cowrie. SSH decoys are not forked. |
 | 6 | Geolocation | Derived from public data. Approximate. Does not identify individuals. |
+| 7 | Fork pool refill | Pool is refilled synchronously during provisioning (best-effort). Background refill on request arrival. No dedicated ARQ job yet. |
+| 8 | Fork isolation | Attackers who share a NAT address are diverted together (by IP). An attacker who changes IP looks new until SENTINEL scores them again. |
+| 9 | Evidence point retention | Evidence points remain in Virtax until the Vault record is manually deleted. No automatic retention policy is enforced yet. |
 
 Full limitations record: [`LIMITATIONS.md`](LIMITATIONS.md)

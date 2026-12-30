@@ -395,6 +395,7 @@ phantom/
 │   ├── API.md
 │   ├── CYBER_DETECTIVE.md
 │   ├── DATABASE.md
+│   ├── DECOY_FORK.md                 ← Decoy fork deep-dive
 │   ├── DEPLOYMENT.md
 │   ├── DEVELOPER_INTEGRATION_GUIDE.md
 │   ├── DEVELOPMENT.md

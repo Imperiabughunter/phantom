@@ -243,6 +243,7 @@ phantom/
 │   ├── API.md                        Full REST API reference
 │   ├── CYBER_DETECTIVE.md            Investigation, callback, and beacon deep-dive
 │   ├── DATABASE.md                   Schema diagrams and migration notes
+│   ├── DECOY_FORK.md                 Decoy fork deep-dive: what it is, how it works, evidence
 │   ├── DEPLOYMENT.md                 Production deployment guide
 │   ├── DEVELOPER_INTEGRATION_GUIDE.md Step-by-step SDK/API integration walkthrough
 │   ├── DEVELOPMENT.md                Local development setup and conventions
@@ -496,6 +497,8 @@ record references it.
 
 - `decoy_environments.template_point_id` — Virtax point id captured once after provisioning
 - `decoy_forks` table — per-fork lifecycle, capture timing, evidence linkage
+
+Full decoy fork documentation: [`DECOY_FORK.md`](DECOY_FORK.md)
 
 ---
 

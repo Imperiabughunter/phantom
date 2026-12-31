@@ -34,7 +34,7 @@ import logging
 import re
 from urllib.parse import parse_qsl, unquote
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -42,6 +42,7 @@ from app.core.dependencies import AuthContext, get_auth_context
 from app.core.config import settings
 from app.core.redis import get_redis
 from app.database.base import get_db
+from app.models.ghost import DecoyEnvironment, DecoyProfile
 from app.core.exceptions import InfrastructureError
 from app.modules.nerve.provider import get_provider
 from app.services import ghost
@@ -150,8 +151,29 @@ def _address(value: str | None) -> str | None:
         return None
 
 
+_refilling: set[str] = set()
+
+
+async def _refill_pool(open_db, env_id: str) -> None:
+    """Tops the fork pool up after /check has answered, on a database session of its own."""
+    if env_id in _refilling:
+        return
+    _refilling.add(env_id)
+    try:
+        async for db in open_db():
+            env = await db.get(DecoyEnvironment, env_id)
+            if env and env.status == "running":
+                await ghost.fill_fork_pool(db, env, await db.get(DecoyProfile, env.profile_id))
+    except Exception:
+        logger.exception("Pool refill failed for env %s", env_id)
+    finally:
+        _refilling.discard(env_id)
+
+
 @router.get("/check", include_in_schema=False)
 async def check(
+    request: Request,
+    background: BackgroundTasks,
     x_real_ip: str | None = Header(default=None),
     x_original_uri: str = Header(default="/"),
     x_phantom_application: str = Header(default=""),
@@ -187,6 +209,10 @@ async def check(
         await db.commit()
         # Write to Redis so the nginx stale cache has a companion server-side record.
         await _mark_diverted(org_id, x_phantom_application, source_ip)
+        if settings.PHANTOM_DECOY_FORK:
+            # Rule 5: the replacement machine is made after the answer, never during it.
+            open_db = request.app.dependency_overrides.get(get_db, get_db)
+            background.add_task(_refill_pool, open_db, env.id)
 
     return Response(status_code=403)
 

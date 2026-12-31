@@ -1,5 +1,5 @@
 import { vault } from '../services/api.js'
-import { formatRelative, statusBadge, hashShort, formatBytes } from '../utils/formatters.js'
+import { escapeHtml, formatRelative, statusBadge, hashShort, formatBytes } from '../utils/formatters.js'
 import { toast } from '../utils/notifications.js'
 
 export async function renderVault(container) {
@@ -36,11 +36,11 @@ export async function renderVault(container) {
       c.innerHTML = `<div class="table-container"><table>
         <thead><tr><th>Title</th><th>Type</th><th>SHA256</th><th>Integrity</th><th>Source</th><th>Collected</th><th>Actions</th></tr></thead>
         <tbody>${items.map(e => `<tr>
-          <td>${e.title}</td>
-          <td><span class="badge badge-info">${e.evidence_type}</span></td>
+          <td>${escapeHtml(e.title)}</td>
+          <td><span class="badge badge-info">${escapeHtml(e.evidence_type)}</span></td>
           <td class="text-mono">${hashShort(e.sha256)}</td>
           <td>${statusBadge(e.integrity_status)}</td>
-          <td>${e.source}</td>
+          <td>${escapeHtml(e.source)}</td>
           <td>${formatRelative(e.collected_at)}</td>
           <td style="display:flex;gap:4px">
             <button class="btn btn-secondary btn-sm" data-verify="${e.id}">Verify</button>

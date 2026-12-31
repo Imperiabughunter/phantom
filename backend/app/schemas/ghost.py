@@ -20,7 +20,7 @@ class DecoyProfileCreate(BaseModel):
     lifetime_minutes: int = Field(default=120, ge=5, le=1440)
     network_policy: Dict[str, Any] = Field(default_factory=dict)
     egress_policy: str = Field(default="blocked", pattern=r"^(blocked|monitored|open)$")
-    cleanup_policy: str = Field(default="terminate", pattern=r"^(terminate|snapshot|keep)$")
+    cleanup_policy: str = Field(default="snapshot", pattern=r"^(terminate|snapshot|keep)$")
 
 
 class DecoyProfileResponse(BaseModel):

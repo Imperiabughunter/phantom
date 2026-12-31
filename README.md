@@ -7,6 +7,67 @@
   ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═══╝   ╚═╝    ╚═════╝ ╚═╝     ╚═╝
 -->
 
+# PHANTOM
+
+**An entry for the [Virtax Holiday Hackathon](https://virtax.dev/hackathon).** PHANTOM diverts
+attackers into decoy microVMs on Virtax, gives each one a private copy, and keeps that copy's
+state as evidence.
+
+**▶ [Watch the demo (2:55)](https://youtu.be/u0t9QXTionU)**
+
+## What was built during the hackathon
+
+The hackathon opened on 21 December 2026; this repository's history starts on 27 December.
+
+- **Virtax provider** (`backend/app/modules/nerve/provider.py`): decoy microVMs, capture to points, forks
+- **Decoy Forks** ([`docs/DECOY_FORK.md`](docs/DECOY_FORK.md)): a warm pool and one microVM per attacker
+- **Gateway** (`gateway/`, `backend/app/api/gateway_routes.py`): nginx asks PHANTOM where each request goes
+- Detection, decoy sessions, evidence vault, console and Python SDK
+
+## How PHANTOM uses Virtax
+
+| Virtax primitive | What PHANTOM does with it | Why it matters |
+|---|---|---|
+| Machine from an OCI image | Each decoy is a microVM | An attacker is never on a production host |
+| Point (capture) | Template of a clean decoy; evidence of a used one | The state the attacker left can be examined later |
+| Machine from a point | A warm pool of forks, one per attacker, carrying on from the template's memory and disk | Attackers cannot see or affect each other |
+| Network per machine, `egress=False` | Every decoy and fork gets its own | A decoy has no way out |
+| `inside.tunnel` | The only route from the gateway to a decoy's web service | Web decoys need no public port |
+
+## See it run on Virtax
+
+On a Linux server with KVM and kernel 6.17 or later
+([one-server install](https://docs.virtax.dev/setup/install/one-server)), with
+`backend/requirements.txt` installed:
+
+```bash
+VIRTAX_API=<node address> VIRTAX_API_KEY=<key> python scripts/virtax_proof.py
+```
+
+It provisions a decoy, diverts two attackers to their own forks, serves a request from inside one,
+captures it as evidence and tears everything down. It needs no Postgres or Redis.
+
+## Measured on a real cluster
+
+30 December 2026, one Virtax worker with 8 CPUs and 24 GB, decoys of 512 MiB.
+Single runs, not averages.
+
+| What | Result |
+|---|---|
+| Decoy from image until its web service answers | 4.6 s |
+| Capture of the clean decoy to a point | 0.78 s |
+| Fork from that point until its web service answers | 0.27 s and 0.28 s |
+| Evidence capture of a fork | 0.26 s |
+| Request served from inside a fork | 0.06 s |
+
+`scripts/virtax_proof.py` passed every step. In `backend/tests/test_virtax_live.py`, 7 of 8 tests passed:
+
+- A fork's connections to the cluster host and to public addresses all timed out.
+- A machine restored from an evidence point still had the file written before the capture.
+- Ten forks ran at once.
+
+The eighth test expects a cluster with no other PHANTOM machines, and this one was also running two decoys.
+
 <div align="center">
 
 ```
@@ -424,6 +485,7 @@ phantom/
   ◉  PostgreSQL 15+
   ◉  Redis   7+
   ◎  Docker  (optional — simplest way to run Postgres and Redis locally)
+  ◎  Virtax 0.1.26+ 
 ```
 
 ---
@@ -456,14 +518,20 @@ cp .env.example .env
 # Edit .env — set SECRET_KEY at minimum
 ```
 
-**Minimum required:**
+**Running on Virtax (the primary path):**
 
 ```env
 DATABASE_URL=postgresql+asyncpg://phantom:phantom@localhost:5432/phantom
 REDIS_URL=redis://localhost:6379/0
 SECRET_KEY=<64+ char random string>
-PHANTOM_INFRA_PROVIDER=mock
+PHANTOM_INFRA_PROVIDER=virtax
+VIRTAX_API=<a control node's address, no scheme or port>
+VIRTAX_API_KEY=<from .virtax-state/api-key>
+PHANTOM_DECOY_FORK=true
 ```
+
+**Development fallback, without a cluster:** set `PHANTOM_INFRA_PROVIDER=mock` (the default).
+No real VMs are made, and records are labelled simulated.
 
 **AI provider (optional — rule-based fallback works without any key):**
 
@@ -693,7 +761,8 @@ See [`docs/DEVELOPER_INTEGRATION_GUIDE.md`](docs/DEVELOPER_INTEGRATION_GUIDE.md)
 
 ## `◈ 19 — VIRTAX INTEGRATION`
 
-PHANTOM uses **Virtax** as its microVM infrastructure provider.
+PHANTOM is built to run on **Virtax**: the primary deployment path is `PHANTOM_INFRA_PROVIDER=virtax`.
+It talks to the cluster through the Python SDK, and only `backend/app/modules/nerve/provider.py` does.
 
 ```
   Website      ──▶  https://virtax.dev
@@ -713,7 +782,7 @@ Full integration documentation: [`docs/VIRTAX_INTEGRATION.md`](docs/VIRTAX_INTEG
 
 | `BEHAVIOUR` | `MOCK PROVIDER` | `REAL VIRTAX PROVIDER` |
 |---|---|---|
-| Machine provisioning | In-process, no real VMs | HTTP calls to Virtax REST bridge |
+| Machine provisioning | In-process, no real VMs | Virtax Python SDK (gRPC) |
 | Record labelling | `is_simulated: true` on all records | `is_simulated: false` |
 | Available on Windows | ✓ Yes | ✗ Requires Linux/KVM |
 | Configuration | `PHANTOM_INFRA_PROVIDER=mock` | `PHANTOM_INFRA_PROVIDER=virtax` |
@@ -746,7 +815,7 @@ Full security model: [`docs/SECURITY.md`](docs/SECURITY.md)
 ## `◈ 22 — CURRENT LIMITATIONS`
 
 ```
-  01  Virtax real provider     — Requires Linux/KVM cluster. Windows uses mock.
+  01  Virtax real provider     — Requires Linux/KVM cluster. Windows environment uses mock provider.
   02  Dynamic file analysis    — Requires live Virtax sandbox. Static analysis
                                  works fully on all platforms.
   03  AI report generation     — Falls back to rule-based when no API key set.
@@ -757,8 +826,9 @@ Full security model: [`docs/SECURITY.md`](docs/SECURITY.md)
                                  Jobs run inline in development.
   06  SSH decoy routing        — Requires Virtax cluster to expose a public TCP
                                  port for the Cowrie SSH environment.
-  07  Fork pool refill         — Filled synchronously during provisioning and
-                                 on first session arrival. No dedicated ARQ job yet.
+  07  Fork pool refill         — Runs after the gateway has answered. A burst of new
+                                 attackers can empty the pool; they share the decoy
+                                 until it refills.
   08  Fork isolation (NAT)     — Clients behind the same NAT address are diverted
                                  together. IP change looks new until re-scored.
   09  Evidence point retention — Evidence points remain in Virtax until the Vault

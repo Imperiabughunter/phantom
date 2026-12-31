@@ -21,13 +21,16 @@ export async function renderSentinel(container) {
 
   let activeTab = 'incidents'
 
-  async function loadTab(tab) {
+  async function loadTab(tab, quiet = false) {
     activeTab = tab
     const c = document.getElementById('sentinel-tab-content')
-    c.innerHTML = `<div class="skeleton" style="height:200px;border-radius:8px"></div>`
-    if (tab === 'incidents') await loadIncidents(c)
-    else if (tab === 'events') await loadEvents(c)
-    else await loadRules(c)
+    if (!quiet) c.innerHTML = `<div class="skeleton" style="height:200px;border-radius:8px"></div>`
+    const next = document.createElement('div')
+    if (tab === 'incidents') await loadIncidents(next)
+    else if (tab === 'events') await loadEvents(next)
+    else await loadRules(next)
+    // Another tab may have been opened meanwhile, and a failed refresh leaves nothing to show.
+    if (tab === activeTab && (!quiet || next.hasChildNodes())) c.replaceChildren(next)
   }
 
   container.querySelectorAll('.tab').forEach(t => {
@@ -40,6 +43,7 @@ export async function renderSentinel(container) {
 
   document.getElementById('sentinel-refresh')?.addEventListener('click', () => loadTab(activeTab))
   document.getElementById('submit-event-btn')?.addEventListener('click', showSubmitEventModal)
+  container.onrefresh = () => loadTab(activeTab, true)
   await loadTab('incidents')
 }
 

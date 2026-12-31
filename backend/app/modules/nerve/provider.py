@@ -568,30 +568,18 @@ class VirtaxProvider(BaseProvider):
     async def fork_machine(self, point_id: str, name: str, service: Service | None = None) -> OperationResult:
         """Create a new machine from an existing Virtax point with a fresh isolated network.
 
-        Uses client.image.point(point_id) to retrieve the disk id the SDK requires for
-        FromPoint, then creates a new machine with egress=False on a fresh network.
-        A machine restored from a point does not inherit the original's network settings —
-        egress must be declared explicitly on every new NetDevice.
+        The machine carries on from the point, processes and environment included, on a
+        copy of the point's boot disk.  Egress is not inherited: it is declared on the
+        new NetDevice.
         """
         async def work(client):
-            # Retrieve the disk id the SDK requires.
-            # client.image.point(point_id) returns the Point object whose .disk
-            # is the boot disk snapshot that FromPoint needs.
-            point = await client.image.point(point_id)
-            if not point or not point.disk:
-                raise RuntimeError(
-                    f"Point {point_id!r} has no disk — it may have been deleted or is not ready"
-                )
-
-            network = await client.network.create(name=name, labels=LABELS)
-            machine = None
+            # Waits for the point to be ready and copies its boot disk.
+            start = await client.image.point(point_id)
+            network = machine = None
             try:
-                command: list[str] = list(service.command or ()) if service else []
+                network = await client.network.create(name=name, labels=LABELS)
                 machine = await client.machine.create(
-                    virtax.FromPoint(disk=point.disk),
-                    command=command[:1] or None,
-                    args=command[1:] or None,
-                    env=service.env if service else None,
+                    start,
                     devices=[virtax.NetDevice(network=network.id, name="eth0", egress=False)],
                     name=name,
                     labels=LABELS,
@@ -609,7 +597,9 @@ class VirtaxProvider(BaseProvider):
                         if machine:
                             await self._remove(client, machine.id)
                         else:
-                            await client.network.remove(network)
+                            await client.disk.remove(start.disk)
+                            if network:
+                                await client.network.remove(network)
                 except Exception:
                     logger.exception("Fork cleanup failed; remove what is named %s by hand", name)
                 raise

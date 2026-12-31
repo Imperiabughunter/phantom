@@ -138,7 +138,7 @@ async def seed():
             session_limit=10,
             lifetime_minutes=120,
             egress_policy="blocked",
-            cleanup_policy="terminate",
+            cleanup_policy="snapshot",
         )
         db.add(decoy_profile)
 

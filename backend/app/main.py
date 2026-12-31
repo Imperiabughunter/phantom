@@ -1,6 +1,7 @@
 """PHANTOM FastAPI application entry point."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -42,7 +43,10 @@ async def lifespan(app: FastAPI):
         f"PHANTOM backend starting | env={settings.APP_ENV} | "
         f"infra_provider={provider.name}{provider_note} | ai={settings.AI_PROVIDER}"
     )
+    from app.core.events import forward_events
+    forwarding = asyncio.create_task(forward_events())
     yield
+    forwarding.cancel()
     from app.core.redis import close_redis
     await close_redis()
     logger.info("PHANTOM shutdown complete")

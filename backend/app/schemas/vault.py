@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 class EvidenceCreate(BaseModel):
     evidence_type: str = Field(
-        pattern=r"^(file|event|session|callback|network|analysis_report|screenshot|custom)$"
+        pattern=r"^(file|event|session|callback|network|analysis_report|screenshot|snapshot|custom)$"
     )
     title: str = Field(min_length=1, max_length=500)
     description: Optional[str] = None

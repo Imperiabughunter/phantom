@@ -12,7 +12,7 @@
 
 | Limitation | Status | Notes |
 |---|---|---|
-| Fork pool refill | Synchronous only | The pool is filled during environment provisioning and on-demand when a session opens. No dedicated ARQ background job refills it continuously. |
+| Fork pool refill | After each gateway decision | Refilled after the gateway has answered. A burst of new attackers can empty the pool; they share the decoy until it refills. No ARQ job refills it. |
 | IP-based divert key | Shared NAT | All clients behind the same NAT address are diverted together. An attacker who changes IP address looks new until SENTINEL scores them again. |
 | Evidence point retention | Manual cleanup | Evidence points remain in Virtax until the corresponding Vault record is manually deleted. No automatic retention policy is enforced yet. |
 | Fork on mock provider | Fully simulated | MockProvider forks are in-process only — no real VM isolation. Use `PHANTOM_INFRA_PROVIDER=virtax` for real isolation. |

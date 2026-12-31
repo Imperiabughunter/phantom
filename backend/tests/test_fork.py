@@ -18,7 +18,7 @@ from app.core.config import settings
 from app.decoys.web import Decoy
 from app.models.ghost import DecoyEnvironment, DecoyFork, DecoySession
 from app.models.mixins import utcnow
-from app.modules.nerve.provider import MockProvider
+from app.modules.nerve.provider import MockProvider, OperationResult
 
 ATTACKER_A = "203.0.113.10"
 ATTACKER_B = "203.0.113.11"
@@ -242,14 +242,10 @@ async def test_fork_from_nonexistent_point_fails_gracefully():
 @pytest.mark.asyncio
 async def test_pool_empty_falls_back_to_shared(fork_env, client, monkeypatch, db_session):
     """When the pool is exhausted the session still opens — using the shared machine."""
-    # First consume all ready forks by diverting two attackers.
-    # The pool starts at DECOY_FORK_POOL_SIZE=2, so after two diversions it's empty.
+    # Cap new forks first so the pool cannot be refilled, then use up the two ready ones.
+    monkeypatch.setattr(settings, "DECOY_FORK_MAX", 0)
     assert await fork_env.do_diverts(ATTACKER_A)
     assert await fork_env.do_diverts(ATTACKER_B)
-
-    # Now cap new fork creation so the pool cannot be refilled.
-    monkeypatch.setattr(settings, "DECOY_FORK_POOL_SIZE", 0)
-    monkeypatch.setattr(settings, "DECOY_FORK_MAX", 0)
 
     # A third attacker should fall back to the shared environment gracefully.
     NEW_IP = "198.51.100.99"
@@ -336,7 +332,9 @@ async def test_capture_idempotent(fork_env, client):
 @pytest.mark.asyncio
 async def test_capture_no_fork_returns_informative_message(fork_env, client, monkeypatch):
     """Capture on a session that has no fork (pool was empty) returns a clear message."""
-    monkeypatch.setattr(settings, "DECOY_FORK_MAX", 0)
+    monkeypatch.setattr(settings, "DECOY_FORK_MAX", 0)  # no refills
+    assert await fork_env.do_diverts("203.0.113.20")     # these two empty the pool
+    assert await fork_env.do_diverts("203.0.113.21")
     assert await fork_env.do_diverts(ATTACKER_B)
 
     sessions = (await client.get("/api/v1/ghost/sessions",
@@ -401,7 +399,8 @@ async def test_apply_machine_merges_provider_metadata(monkeypatch, db_session, c
     env = DecoyEnvironment(
         organisation_id="org-1", profile_id="p-1", provider="mock",
         status="running",
-        provider_metadata={"template_point_id": "mock-s-abc", "since": "2026-01-01T00:00:00+00:00"},
+        provider_metadata={"template_point_id": "mock-s-abc", "since": "2026-01-01T00:00:00+00:00",
+                           "ssh_log_offset": 900, "snapshot_id": "old"},
     )
 
     apply_machine(env, profile, {"ip": "10.0.0.5"})
@@ -410,6 +409,8 @@ async def test_apply_machine_merges_provider_metadata(monkeypatch, db_session, c
     assert env.provider_metadata.get("template_point_id") == "mock-s-abc"
     # since must have been updated.
     assert "since" in env.provider_metadata
+    # What described the previous machine must be gone: a new log starts at 0.
+    assert not {"ssh_log_offset", "snapshot_id"} & set(env.provider_metadata)
     assert env.ip_address == "10.0.0.5"
 
 
@@ -482,3 +483,89 @@ async def test_expired_session_fork_captured_by_end_sessions(
 
     # Fork was captured (has activity) or terminated (no activity).
     assert session_data["fork_capture_status"] in ("captured", "terminated", "capture_failed")
+
+
+async def _claimed_fork(db_session, source_ip):
+    """The fork record of the session this address has."""
+    session = (await db_session.execute(
+        select(DecoySession).where(DecoySession.source_ip == source_ip)
+    )).scalar_one()
+    return session, await db_session.get(DecoyFork, session.extra_metadata["fork_id"])
+
+
+async def _expire(db_session, session):
+    from datetime import timedelta
+    from app.services.ghost import end_sessions, _session_idle
+    session.updated_at = utcnow() - _session_idle() - timedelta(seconds=10)
+    await db_session.flush()
+    await end_sessions(db_session)
+
+
+@pytest.fixture
+def removed(monkeypatch):
+    """Ids of the machines the provider was told to remove."""
+    ids, real = [], MockProvider.terminate_machine
+
+    async def terminate(self, machine_id):
+        ids.append(machine_id)
+        return await real(self, machine_id)
+
+    monkeypatch.setattr(MockProvider, "terminate_machine", terminate)
+    return ids
+
+
+@pytest.mark.asyncio
+async def test_machine_removed_after_on_demand_capture(fork_env, client, db_session, removed):
+    """A fork captured on demand must still lose its machine when the session ends."""
+    assert await fork_env.do_diverts(ATTACKER_A)
+    await fork_env.do_decoy(uri="/.env")
+    session, fork = await _claimed_fork(db_session, ATTACKER_A)
+    await client.post(f"/api/v1/ghost/sessions/{session.id}/capture", headers=fork_env.headers)
+
+    await _expire(db_session, session)
+
+    assert fork.machine_id in removed
+
+
+@pytest.mark.asyncio
+async def test_machine_removed_after_failed_capture(fork_env, db_session, removed, monkeypatch):
+    """A failed capture is recorded as such, and the machine is not left running."""
+    assert await fork_env.do_diverts(ATTACKER_A)
+    await fork_env.do_decoy(uri="/.env")
+    session, fork = await _claimed_fork(db_session, ATTACKER_A)
+
+    async def broken(self, machine_id, name):
+        return OperationResult("create_snapshot", None, "failed", error="no room")
+
+    monkeypatch.setattr(MockProvider, "create_snapshot", broken)
+    await _expire(db_session, session)
+
+    assert fork.status == "capture_failed"
+    assert fork.machine_id in removed
+
+
+@pytest.mark.asyncio
+async def test_fork_not_marked_terminated_when_removal_fails(fork_env, db_session, monkeypatch):
+    """A machine that may still run stays counted, so a later cleanup tries it again."""
+    assert await fork_env.do_diverts(ATTACKER_A)
+    session, fork = await _claimed_fork(db_session, ATTACKER_A)
+
+    async def broken(self, machine_id):
+        return OperationResult("terminate_machine", machine_id, "failed", error="unreachable")
+
+    monkeypatch.setattr(MockProvider, "terminate_machine", broken)
+    await _expire(db_session, session)
+
+    assert fork.status != "terminated"
+
+
+@pytest.mark.asyncio
+async def test_a_forked_visit_is_kept_once(fork_env, client, monkeypatch, tmp_path):
+    """The shared machine nobody was on is not kept as evidence next to the attacker's own fork."""
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    assert await fork_env.do_diverts(ATTACKER_A)
+    await fork_env.do_decoy(uri="/admin", ip=ATTACKER_A)
+    ended = await client.post(f"/api/v1/ghost/environments/{fork_env.env_id}/terminate", headers=fork_env.headers)
+    assert ended.json()["status"] == "terminated"
+    items = (await client.get("/api/v1/vault/evidence", headers=fork_env.headers)).json()["items"]
+    assert [i["evidence_type"] for i in items] == ["custom"]

@@ -93,6 +93,17 @@ import asyncio
 import time
 
 
+async def _output(client, machine_id: str, command: list[str]) -> bytes:
+    """Runs a command in a machine to its end and returns what it wrote."""
+    said = b""
+    async with await client.inside.exec(machine_id, command) as running:
+        await running.end()
+        async for written in running:
+            if isinstance(written, virtax.Output):
+                said += written.bytes
+    return said
+
+
 async def _left_with_points() -> tuple[int, ...]:
     """Count of PHANTOM-labelled resources including points."""
     async with virtax.AsyncClient(API, proof=KEY or None) as client:
@@ -282,7 +293,7 @@ async def test_capture_as_evidence_and_restore():
 
     # Simulate attacker activity — write a marker file inside the fork via exec.
     async with virtax.AsyncClient(API, proof=KEY or None) as client:
-        await client.inside.exec(fork.resource_id, ["sh", "-c", "echo ATTACKER > /tmp/marker"])
+        await _output(client, fork.resource_id, ["sh", "-c", "echo ATTACKER > /tmp/marker"])
 
     # Capture the fork (this is what ghost._capture_fork calls).
     t0 = time.monotonic()
@@ -296,7 +307,7 @@ async def test_capture_as_evidence_and_restore():
     restored = await p.fork_machine(evidence_point, "restore-verify", SERVICES["web_app"])
     assert restored.status == "completed", restored.error
     async with virtax.AsyncClient(API, proof=KEY or None) as client:
-        result = await client.inside.exec(restored.resource_id, ["cat", "/tmp/marker"])
+        result = await _output(client, restored.resource_id, ["cat", "/tmp/marker"])
     assert b"ATTACKER" in result, "Marker not found in restored fork — capture did not preserve state"
     print("[VERIFIED] restored fork contains attacker marker")
 
@@ -360,7 +371,8 @@ async def test_cleanup_leaves_nothing(monkeypatch):
     # Machines, disks, networks, ports are gone.
     async with virtax.AsyncClient(API, proof=KEY or None) as client:
         remaining_machines = await client.machine.list(labels=nerve.LABELS)
-        remaining_disks = await client.disk.list(labels=nerve.LABELS)
+        remaining_disks = [d for d in await client.disk.list(labels=nerve.LABELS)
+                           if not d.frozen]  # frozen disks belong to the retained points
         remaining_networks = await client.network.list(labels=nerve.LABELS)
         remaining_ports = await client.port.list(labels=nerve.LABELS)
         remaining_points = [str(pt.id) for pt in await client.point.list(labels=nerve.LABELS)]

@@ -138,3 +138,63 @@ async def test_refresh_token(client, registered_user):
     resp = await client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_token})
     assert resp.status_code == 200
     assert "access_token" in resp.json()
+
+
+@pytest.mark.asyncio
+async def test_live_updates_reach_only_their_own_organisation(monkeypatch):
+    """What any process publishes comes out at the clients of that organisation, with and without Redis."""
+    import asyncio
+    from app.core import events
+
+    queue = asyncio.Queue()
+
+    class FakeRedis:
+        async def publish(self, channel, message):
+            await queue.put({"type": "message", "data": message})
+
+        def pubsub(self):
+            return self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def subscribe(self, channel):
+            pass
+
+        async def listen(self):
+            while True:
+                yield await queue.get()
+
+    class Client:
+        def __init__(self):
+            self.got = asyncio.Queue()
+
+        async def accept(self):
+            pass
+
+        async def send_text(self, text):
+            await self.got.put(text)
+
+    mine, other = Client(), Client()
+    await events.ws_manager.connect(mine, "org-a")
+    await events.ws_manager.connect(other, "org-b")
+    fake = FakeRedis()
+    monkeypatch.setattr(events, "get_redis", lambda: fake)
+    forwarding = asyncio.create_task(events.forward_events())
+    try:
+        await events.publish("org-a", "decoy.activity", {"n": 1})
+        assert '"n": 1' in await asyncio.wait_for(mine.got.get(), 2)
+
+        def down():
+            raise ConnectionError
+        monkeypatch.setattr(events, "get_redis", down)
+        await events.publish("org-a", "decoy.activity", {"n": 2})
+        assert '"n": 2' in await asyncio.wait_for(mine.got.get(), 2)
+        assert other.got.empty()
+    finally:
+        forwarding.cancel()
+        events.ws_manager.disconnect(mine, "org-a")
+        events.ws_manager.disconnect(other, "org-b")

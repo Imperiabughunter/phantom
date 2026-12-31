@@ -48,6 +48,11 @@ services:
       PHANTOM_INFRA_PROVIDER: ${PHANTOM_INFRA_PROVIDER:-mock}
       VIRTAX_API: ${VIRTAX_API:-}
       VIRTAX_API_KEY: ${VIRTAX_API_KEY:-}
+      PHANTOM_DECOY_FORK: ${PHANTOM_DECOY_FORK:-false}
+      DECOY_FORK_POOL_SIZE: ${DECOY_FORK_POOL_SIZE:-2}
+      DECOY_FORK_MAX: ${DECOY_FORK_MAX:-10}
+      DECOY_SESSION_IDLE_MINUTES: ${DECOY_SESSION_IDLE_MINUTES:-30}
+      DECOY_MAX_ACTIVITY: ${DECOY_MAX_ACTIVITY:-1000}
     volumes:
       - uploads:/uploads
       - decoy-ssh:/cowrie/cowrie-git/var:ro

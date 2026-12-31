@@ -51,8 +51,10 @@ def apply_machine(env: DecoyEnvironment, profile: DecoyProfile, machine: dict[st
         {"port": service.port, "protocol": service.protocol,
          **({"address": machine["address"]} if machine.get("address") else {})}
     ]
-    # Merge — never replace — so other keys are preserved.
-    env.provider_metadata = {**(env.provider_metadata or {}), "since": utcnow().isoformat()}
+    # Merge, so other keys are preserved, but drop what described the previous machine.
+    kept = {k: v for k, v in (env.provider_metadata or {}).items()
+            if k not in ("ssh_log_offset", "snapshot_id", "error")}
+    env.provider_metadata = {**kept, "since": utcnow().isoformat()}
 
 
 # ── Profiles ───────────────────────────────────────────────────────────────────
@@ -426,8 +428,10 @@ async def _terminate_fork(
     provider = get_provider()
     result = await provider.terminate_machine(fork.machine_id)
     if result.status != "completed":
+        # It may still be running: leave the status so that a later cleanup tries again.
         logger.warning("Could not terminate fork machine %s: %s",
                        fork.machine_id, result.error)
+        return
     # Preserve capture_failed for audit — only transition other statuses to terminated.
     if fork.status != "capture_failed":
         fork.status = "terminated"
@@ -501,18 +505,14 @@ async def _close_session_fork(
     # Already fully handled.
     if fork.status == "terminated":
         return
-    if fork.status == "captured":
-        # Machine already gone, just clear the divert key.
-        await _clear_divert_key(session)
-        return
 
-    # Only capture forks that the attacker actually used.
-    if session.activity_count > 0 and fork.status not in ("capture_failed",):
+    # Only capture forks that the attacker actually used, and only once.
+    if session.activity_count > 0 and fork.status not in ("captured", "capture_failed"):
         await _capture_fork(db, fork, session, env)
 
-    # Terminate machine (status preserved as capture_failed when appropriate).
-    if fork.status not in ("capture_failed",):
-        await _terminate_fork(db, fork)
+    # Capturing leaves the machine running, so remove it whatever the outcome
+    # (_terminate_fork keeps the capture_failed status for the audit trail).
+    await _terminate_fork(db, fork)
 
     # Clear Redis so the address can be re-evaluated immediately.
     await _clear_divert_key(session)
@@ -594,6 +594,67 @@ async def _cleanup_template_point(
                        env.template_point_id, result.error)
 
 
+async def _preserve(db: AsyncSession, env: DecoyEnvironment, actor_id: str, reason: str) -> None:
+    """Keeps a visited decoy as evidence, memory and disk, right before it is wiped.
+
+    The snapshot stays in the cluster. VAULT seals the record of it with a hash: which snapshot, and
+    everything that was recorded in the decoy. A failed snapshot does not keep the decoy alive: ending
+    it matters more, and what the attacker did is in the database already.
+    """
+    profile = await get_profile(db, env.organisation_id, env.profile_id)
+    state = env.provider_metadata or {}
+    if (profile.cleanup_policy != "snapshot" or env.status != "running" or not env.session_count
+            or not env.provider_resource_id or state.get("snapshot_id")):
+        return
+
+    # Sessions of before a reset are in the record of that reset, and whoever had a fork
+    # was never on this machine: _capture_fork keeps that evidence.
+    since = datetime.fromisoformat(state["since"]) if state.get("since") else env.created_at
+    sessions = [s for s in (await db.execute(
+        select(DecoySession).where(DecoySession.environment_id == env.id, DecoySession.created_at >= since)
+        .order_by(DecoySession.created_at)
+    )).scalars() if not s.extra_metadata.get("fork_id")]
+    if not sessions:
+        return
+
+    from app.modules.nerve.provider import get_provider
+    from app.schemas.vault import EvidenceCreate
+    from app.services.vault import store_evidence
+    result = await get_provider().create_snapshot(env.provider_resource_id, f"evidence-{env.id[:8]}")
+    if result.status != "completed":
+        logger.error("No snapshot of decoy %s: %s", env.id, result.error)
+        await audit(db, "ghost.snapshot_failed", actor_type="system", actor_id=actor_id,
+                    organisation_id=env.organisation_id, target_type="decoy_environment", target_id=env.id,
+                    context={"error": result.error})
+        return
+    env.provider_metadata = {**state, "snapshot_id": result.resource_id}
+
+    activity: dict[str, list] = {s.id: [] for s in sessions}
+    for a in (await db.execute(
+        select(SessionActivity).where(SessionActivity.session_id.in_(activity)).order_by(SessionActivity.timestamp)
+    )).scalars():
+        activity[a.session_id].append({"at": a.timestamp, "type": a.activity_type, "details": a.details})
+    facts = {
+        "snapshot_id": result.resource_id, "machine_id": env.provider_resource_id, "environment_id": env.id,
+        "provider": env.provider, "is_simulated": env.is_simulated, "reason": reason,
+    }
+    record = {**facts, "taken_at": utcnow(), "sessions": [
+        {"id": s.id, "source_ip": s.source_ip, "protocol": s.protocol, "started_at": s.created_at,
+         "activity_count": s.activity_count, "activity": activity[s.id]} for s in sessions
+    ]}
+    await store_evidence(
+        db, env.organisation_id,
+        EvidenceCreate(
+            evidence_type="snapshot", source="GHOST", collection_method="automatic", incident_id=env.incident_id,
+            title=f"{'[SIMULATED] ' if env.is_simulated else ''}Decoy snapshot: {profile.name}",
+            description="The decoy's memory and disk, kept in the cluster as they were right before it was wiped. "
+                        "The hash seals the record of the snapshot and of what was recorded in the decoy.",
+            metadata=facts,
+        ),
+        actor_id, "system", json.dumps(record, default=str, indent=1).encode(),
+    )
+
+
 async def reset_environment(
     db: AsyncSession, org_id: str, env_id: str,
     actor_id: str, ip: str | None = None,
@@ -601,6 +662,7 @@ async def reset_environment(
     env = await get_environment(db, org_id, env_id)
     profile = await get_profile(db, org_id, env.profile_id)
     await _close(db, env)
+    await _preserve(db, env, actor_id, "reset")
 
     # Clear the template point (evidence points are never deleted here).
     # The route handler is responsible for re-capturing the new template point
@@ -645,6 +707,7 @@ async def terminate_environment(
 ) -> DecoyEnvironment:
     env = await get_environment(db, org_id, env_id)
     await _close(db, env)
+    await _preserve(db, env, actor_id, reason)
 
     if settings.PHANTOM_DECOY_FORK:
         await _cleanup_template_point(db, env)
@@ -771,6 +834,8 @@ async def record_activity(
             timestamp=timestamp or utcnow(),
         ))
     await db.flush()
+    from app.core.events import publish
+    await publish(session.organisation_id, "decoy.activity", {"session_id": session.id, "activity_type": activity_type})
 
 
 async def _clear_divert_key(session: DecoySession) -> None:

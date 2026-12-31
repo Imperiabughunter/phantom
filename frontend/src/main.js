@@ -2,7 +2,8 @@
  * PHANTOM Developer Console — main entry point.
  * Client-side router without a frontend framework.
  */
-import { isAuthenticated, loadSession, login, logout, authState } from './services/auth.js'
+import { isAuthenticated, loadSession, login, logout, authState, getStoredToken } from './services/auth.js'
+import { connectWebSocket } from './services/websocket.js'
 import { toast } from './utils/notifications.js'
 
 import { renderOverview }     from './pages/overview.js'
@@ -150,6 +151,7 @@ async function navigate(page, skipHistoryPush = false) {
   const content = document.getElementById('page-content')
   if (!content) return
 
+  content.onrefresh = null
   content.innerHTML = `<div style="padding:2rem 0;text-align:center;color:var(--text-muted)">Loading…</div>`
   try {
     await ROUTES[page].render(content)
@@ -162,6 +164,17 @@ async function navigate(page, skipHistoryPush = false) {
     history.pushState({ page }, '', `#${page}`)
   }
 }
+
+// Live updates: a page that can refresh quietly sets container.onrefresh. At most one refresh per half second,
+// a moment after the event, because the server sends it just before it saves.
+let refreshTimer = null
+window.addEventListener('phantom:ws', (e) => {
+  if (refreshTimer || ['connected', 'ping'].includes(e.detail.type)) return
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null
+    document.getElementById('page-content')?.onrefresh?.()
+  }, 500)
+})
 
 window.addEventListener('popstate', (e) => {
   const page = e.state?.page || location.hash.slice(1) || 'overview'
@@ -184,6 +197,7 @@ async function init() {
   if (pageFromHash && ROUTES[pageFromHash]) currentPage = pageFromHash
 
   renderShell(app)
+  connectWebSocket(authState.orgId, getStoredToken())
 }
 
 init()

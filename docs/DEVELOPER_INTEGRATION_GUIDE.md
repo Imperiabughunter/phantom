@@ -423,7 +423,7 @@ Content-Type: application/json
   "session_limit": 10,
   "lifetime_minutes": 120,
   "egress_policy": "blocked",
-  "cleanup_policy": "terminate",
+  "cleanup_policy": "snapshot",
   "exposed_services": [
     {"port": 80, "protocol": "http", "service": "nginx"},
     {"port": 443, "protocol": "https", "service": "nginx"}

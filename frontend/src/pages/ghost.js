@@ -21,13 +21,16 @@ export async function renderGhost(container) {
 
   let activeTab = 'environments'
 
-  async function loadTab(tab) {
+  async function loadTab(tab, quiet = false) {
     activeTab = tab
     const c = document.getElementById('ghost-content')
-    c.innerHTML = `<div class="skeleton" style="height:200px;border-radius:8px"></div>`
-    if (tab === 'environments') await loadEnvironments(c)
-    else if (tab === 'profiles') await loadProfiles(c)
-    else await loadSessions(c)
+    if (!quiet) c.innerHTML = `<div class="skeleton" style="height:200px;border-radius:8px"></div>`
+    const next = document.createElement('div')
+    if (tab === 'environments') await loadEnvironments(next)
+    else if (tab === 'profiles') await loadProfiles(next)
+    else await loadSessions(next)
+    // Another tab may have been opened meanwhile, and a failed refresh leaves nothing to show.
+    if (tab === activeTab && (!quiet || next.hasChildNodes())) c.replaceChildren(next)
   }
 
   container.querySelectorAll('.tab').forEach(t => {
@@ -42,6 +45,7 @@ export async function renderGhost(container) {
   document.getElementById('create-profile-btn')?.addEventListener('click', () =>
     showCreateProfileModal(() => loadTab('profiles'))
   )
+  container.onrefresh = () => { loadTab(activeTab, true); refreshSession() }
   await loadTab('environments')
 }
 
@@ -153,18 +157,29 @@ async function showSession(session) {
     showModal({
       title: `Session from ${escapeHtml(session.source_ip)}`,
       body: `${session.user_agent ? `<p class="text-mono">${escapeHtml(session.user_agent)}</p>` : ''}
-        <div class="table-container" style="max-height:55vh;overflow:auto"><table>
+        <div class="table-container" id="session-activity" data-id="${session.id}" style="max-height:55vh;overflow:auto"><table>
         <thead><tr><th>Time</th><th>What</th><th>Details</th></tr></thead>
-        <tbody>${activity.map(a => `<tr>
-          <td>${formatDate(a.timestamp)}</td>
-          <td>${escapeHtml(a.activity_type)}</td>
-          <td class="text-mono" style="overflow-wrap:anywhere">${describe(a.details)}</td>
-        </tr>`).join('')}</tbody></table></div>
+        <tbody>${activityRows(activity)}</tbody></table></div>
         ${session.activity_count > activity.length ? `<p>Only the first ${activity.length} of ${session.activity_count} actions were kept.</p>` : ''}`,
       confirmLabel: 'Close',
       onConfirm: closeModal,
     })
   } catch (e) { toast.error(e.message) }
+}
+
+const activityRows = (activity) => activity.map(a => `<tr>
+  <td>${formatDate(a.timestamp)}</td>
+  <td>${escapeHtml(a.activity_type)}</td>
+  <td class="text-mono" style="overflow-wrap:anywhere">${describe(a.details)}</td>
+</tr>`).join('')
+
+async function refreshSession() {
+  const box = document.getElementById('session-activity')
+  if (!box) return
+  try {
+    box.querySelector('tbody').innerHTML = activityRows(await ghost.getSessionActivity(box.dataset.id))
+    box.scrollTop = box.scrollHeight
+  } catch { /* the next update tries again */ }
 }
 
 function describe({ user_agent, method, path, status, ...rest }) {
@@ -189,7 +204,12 @@ function showCreateProfileModal(onDone) {
           <option value="monitored">monitored</option>
         </select></div>
       <div class="form-group"><label class="form-label">Lifetime (minutes)</label>
-        <input class="form-input" id="prof-lifetime" type="number" value="120" min="5" max="1440" /></div>`,
+        <input class="form-input" id="prof-lifetime" type="number" value="120" min="5" max="1440" /></div>
+      <div class="form-group"><label class="form-label" for="prof-cleanup">When it ends</label>
+        <select class="form-select" id="prof-cleanup">
+          <option value="snapshot">save a snapshot as evidence if it was visited</option>
+          <option value="terminate">wipe it, keep only the recorded actions</option>
+        </select></div>`,
     confirmLabel: 'Create',
     onConfirm: async () => {
       const name = document.getElementById('prof-name').value.trim()
@@ -199,7 +219,7 @@ function showCreateProfileModal(onDone) {
           name,
           environment_type: document.getElementById('prof-type').value,
           egress_policy: document.getElementById('prof-egress').value.split(' ')[0],
-          cleanup_policy: 'terminate',
+          cleanup_policy: document.getElementById('prof-cleanup').value,
           lifetime_minutes: parseInt(document.getElementById('prof-lifetime').value) || 120,
         })
         toast.success('Profile created.')

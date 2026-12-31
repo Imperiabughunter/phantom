@@ -63,6 +63,7 @@ export async function renderOverview(container) {
   }
 
   document.getElementById('refresh-overview')?.addEventListener('click', load)
+  container.onrefresh = load
   await load()
 }
 

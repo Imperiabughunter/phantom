@@ -1,10 +1,12 @@
 """Background worker for GHOST: records what happens in SSH decoys, and ends what is over."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 
 logger = logging.getLogger("phantom.worker")
+_recording = asyncio.Lock()
 
 
 async def cleanup_expired_environments_job(ctx) -> dict:
@@ -41,6 +43,13 @@ async def cleanup_expired_environments_job(ctx) -> dict:
 
 async def record_sessions_job(ctx) -> dict:
     """Take over the log of every SSH decoy, and end sessions that went quiet."""
+    if _recording.locked():  # a slow run is still busy: reading along would record everything twice
+        return {"recorded": 0, "ended": 0}
+    async with _recording:
+        return await _record_sessions()
+
+
+async def _record_sessions() -> dict:
     from app.database import AsyncSessionLocal
     from app.models.ghost import DecoyEnvironment
     from app.core.exceptions import InfrastructureError
